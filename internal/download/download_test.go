@@ -1,0 +1,140 @@
+package download
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/selmant/annaindexer/internal/config"
+	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/annaindexer/internal/sources"
+)
+
+func TestStorePutGet(t *testing.T) {
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{RemoteKey: "abc"})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.RemoteKey != "abc" {
+		t.Fatalf("RemoteKey = %q", got.RemoteKey)
+	}
+}
+
+func TestStoreExpired(t *testing.T) {
+	store := NewStore(time.Millisecond)
+	id, _ := store.Put(PendingGrab{RemoteKey: "abc"})
+	time.Sleep(2 * time.Millisecond)
+	_, err := store.Get(id)
+	if err != ErrNotFound {
+		t.Fatalf("expected not found, got %v", err)
+	}
+}
+
+func TestBuildWebseedTorrent(t *testing.T) {
+	data := []byte("hello world")
+	torrent, err := BuildWebseedTorrent("test.epub", "http://example.com/file.epub", int64(len(data)), data)
+	if err != nil {
+		t.Fatalf("BuildWebseedTorrent: %v", err)
+	}
+	if len(torrent) == 0 {
+		t.Fatal("empty torrent")
+	}
+	if string(torrent)[:1] != "d" {
+		t.Fatalf("expected dict, got %q", torrent[:10])
+	}
+}
+
+func TestRejectHTMLResponse(t *testing.T) {
+	if err := RejectHTMLResponse("text/html; charset=utf-8", nil); err == nil {
+		t.Fatal("expected reject for text/html")
+	}
+	if err := RejectHTMLResponse("application/octet-stream", []byte("<!DOCTYPE html><html>")); err == nil {
+		t.Fatal("expected reject for HTML body")
+	}
+	if err := RejectHTMLResponse("application/octet-stream", []byte("PK\x03\x04epub")); err != nil {
+		t.Fatalf("unexpected reject: %v", err)
+	}
+}
+
+func TestFetchFileDataRejectsHTML(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<html><body>ads</body></html>")
+	}))
+	defer srv.Close()
+
+	_, _, err := FetchFileData(srv.Client(), srv.URL, 1<<20)
+	if err == nil || !strings.Contains(err.Error(), "HTML") {
+		t.Fatalf("expected HTML error, got %v", err)
+	}
+}
+
+func TestServeFileRejectsHTML(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!DOCTYPE html><html>wall</html>")
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{
+		Source:    model.SourceLibgen,
+		RemoteKey: "abc",
+		Filename:  "book.epub",
+		DirectURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
+	rec := httptest.NewRecorder()
+	h.ServeFile(rec, req, id)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "HTML") {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+}
+
+func TestServeFilePassesBinary(t *testing.T) {
+	payload := []byte("PK\x03\x04fake-epub-bytes")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{
+		Source:    model.SourceLibgen,
+		RemoteKey: "abc",
+		Filename:  "book.epub",
+		DirectURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
+	rec := httptest.NewRecorder()
+	h.ServeFile(rec, req, id)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body = %q want %q", rec.Body.Bytes(), payload)
+	}
+}

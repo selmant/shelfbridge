@@ -1,0 +1,347 @@
+package zlib
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+
+	"github.com/selmant/annaindexer/internal/config"
+	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/annaindexer/internal/sources"
+)
+
+type Source struct {
+	cfg         config.Config
+	client      *sources.HTTPClient
+	apiClient   *http.Client
+	limit       *sources.RateLimiter
+	mu          sync.Mutex
+	loggedIn    bool
+	sessionTS   time.Time
+	personalURL string
+}
+
+func New(cfg config.Config, client *sources.HTTPClient) *Source {
+	jar, _ := cookiejar.New(nil)
+	apiClient := &http.Client{
+		Timeout: cfg.SearchTimeout,
+		Jar:     jar,
+	}
+	if rt := client.Client().Transport; rt != nil {
+		apiClient.Transport = rt
+	}
+	return &Source{
+		cfg:       cfg,
+		client:    client,
+		apiClient: apiClient,
+		limit:     sources.NewRateLimiter(500 * time.Millisecond),
+	}
+}
+
+func (s *Source) Name() model.SourceName { return model.SourceZLib }
+
+func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, error) {
+	text := sources.BuildQueryText(q)
+	if text == "" {
+		return nil, nil
+	}
+	s.limit.Wait()
+
+	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
+		items, err := s.searchAPI(ctx, text)
+		if err == nil && len(items) > 0 {
+			return items, nil
+		}
+	}
+	return s.searchHTML(ctx, text)
+}
+
+func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, error) {
+	if err := s.login(ctx); err != nil {
+		return nil, err
+	}
+	base := s.apiBase()
+	searchURL := base + "/eapi/book/search"
+	form := url.Values{}
+	form.Set("message", query)
+	form.Set("limit", "25")
+	form.Set("page", "1")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, searchURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+
+	resp, err := s.apiClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		s.mu.Lock()
+		s.loggedIn = false
+		s.mu.Unlock()
+		if err := s.login(ctx); err != nil {
+			return nil, err
+		}
+		return s.searchAPI(ctx, query)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("zlib search HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Books []struct {
+			ID        int    `json:"id"`
+			Title     string `json:"title"`
+			Author    string `json:"author"`
+			Year      string `json:"year"`
+			Extension string `json:"extension"`
+			Filesize  int64  `json:"filesize"`
+			Hash      string `json:"hash"`
+			DL        string `json:"dl"`
+		} `json:"books"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+
+	out := make([]model.Release, 0, len(payload.Books))
+	for _, book := range payload.Books {
+		ext := strings.ToLower(strings.TrimSpace(book.Extension))
+		key := fmt.Sprintf("%d", book.ID)
+		if book.Hash != "" {
+			key = fmt.Sprintf("%d:%s", book.ID, book.Hash)
+		}
+		out = append(out, model.Release{
+			Source:    model.SourceZLib,
+			RemoteKey: key,
+			Title:     book.Title,
+			Author:    book.Author,
+			Year:      book.Year,
+			Format:    ext,
+			SizeBytes: book.Filesize,
+			InfoURL:   fmt.Sprintf("%s/book/%d", base, book.ID),
+			Category:  model.CategoryForFormat(ext),
+		})
+	}
+	return out, nil
+}
+
+func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release, error) {
+	for _, mirror := range s.cfg.ZLibMirrors {
+		u := fmt.Sprintf("%s/s/%s", strings.TrimRight(mirror, "/"), url.PathEscape(query))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
+		if s.cfg.ZLibCookie != "" {
+			req.Header.Set("Cookie", s.cfg.ZLibCookie)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode >= 400 {
+			continue
+		}
+		items := ParseSearchHTML(string(body), mirror)
+		if len(items) > 0 {
+			return items, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
+	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
+		if url, name, err := s.resolveAPI(ctx, remoteKey); err == nil {
+			return url, name, nil
+		}
+	}
+	return s.resolveHTML(ctx, remoteKey)
+}
+
+func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, string, error) {
+	if err := s.login(ctx); err != nil {
+		return "", "", err
+	}
+	id := strings.Split(remoteKey, ":")[0]
+	base := s.personalURL
+	if base == "" {
+		base = s.apiBase()
+	}
+	dlURL := fmt.Sprintf("%s/dl/%s", strings.TrimRight(base, "/"), id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+	resp, err := s.apiClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	return resp.Request.URL.String(), remoteKey + ".epub", nil
+}
+
+func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, string, error) {
+	id := strings.Split(remoteKey, ":")[0]
+	for _, mirror := range s.cfg.ZLibMirrors {
+		u := fmt.Sprintf("%s/dl/%s", strings.TrimRight(mirror, "/"), url.PathEscape(id))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
+		if s.cfg.ZLibCookie != "" {
+			req.Header.Set("Cookie", s.cfg.ZLibCookie)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			continue
+		}
+		finalURL := resp.Request.URL.String()
+		resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			return finalURL, id + ".epub", nil
+		}
+	}
+	return "", "", fmt.Errorf("zlib resolve failed for %s", remoteKey)
+}
+
+func (s *Source) apiBase() string {
+	if s.cfg.ZLibURL != "" {
+		return strings.TrimRight(s.cfg.ZLibURL, "/")
+	}
+	if len(s.cfg.ZLibMirrors) > 0 {
+		return strings.TrimRight(s.cfg.ZLibMirrors[0], "/")
+	}
+	return ""
+}
+
+type loginResponse struct {
+	Errors   []string `json:"errors"`
+	Response struct {
+		UserID  int    `json:"user_id"`
+		UserKey string `json:"user_key"`
+	} `json:"response"`
+}
+
+func (s *Source) login(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loggedIn && time.Since(s.sessionTS) < 55*time.Minute {
+		return nil
+	}
+
+	base := s.apiBase()
+	form := url.Values{}
+	form.Set("email", s.cfg.ZLibEmail)
+	form.Set("password", s.cfg.ZLibPassword)
+	form.Set("action", "login")
+	form.Set("gg_json_mode", "1")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/rpc.php", strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+
+	resp, err := s.apiClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var lr loginResponse
+	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
+		return err
+	}
+	if len(lr.Errors) > 0 {
+		return fmt.Errorf("zlib login: %s", strings.Join(lr.Errors, "; "))
+	}
+	if lr.Response.UserID == 0 {
+		return fmt.Errorf("zlib login failed")
+	}
+	s.loggedIn = true
+	s.sessionTS = time.Now()
+
+	dreq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eapi/info/domains", nil)
+	dreq.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+	dresp, err := s.apiClient.Do(dreq)
+	if err == nil {
+		defer dresp.Body.Close()
+		var domains struct {
+			Success bool     `json:"success"`
+			Domains []string `json:"domains"`
+		}
+		if json.NewDecoder(dresp.Body).Decode(&domains) == nil && domains.Success && len(domains.Domains) > 0 {
+			s.personalURL = "https://" + domains.Domains[0]
+		}
+	}
+	if s.personalURL == "" {
+		s.personalURL = base
+	}
+	return nil
+}
+
+var bookRe = regexp.MustCompile(`(?is)<z-bookcard[^>]+id="([^"]+)"`)
+
+func ParseSearchHTML(html, mirror string) []model.Release {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	if err != nil {
+		return nil
+	}
+	var out []model.Release
+	doc.Find("z-bookcard, .book-item, [data-book_id]").Each(func(_ int, sel *goquery.Selection) {
+		id, ok := sel.Attr("id")
+		if !ok {
+			id, ok = sel.Attr("data-book_id")
+		}
+		if !ok || id == "" {
+			if m := bookRe.FindStringSubmatch(sel.Text()); len(m) >= 2 {
+				id = m[1]
+			}
+		}
+		if id == "" {
+			return
+		}
+		title := strings.TrimSpace(sel.Find(".book-title, h3, .title").First().Text())
+		if title == "" {
+			title = strings.TrimSpace(sel.Text())
+		}
+		author := strings.TrimSpace(sel.Find(".book-author, .authors").First().Text())
+		out = append(out, model.Release{
+			Source:    model.SourceZLib,
+			RemoteKey: id,
+			Title:     title,
+			Author:    author,
+			Format:    "epub",
+			InfoURL:   fmt.Sprintf("%s/book/%s", strings.TrimRight(mirror, "/"), id),
+			Category:  model.CategoryEBook,
+		})
+	})
+	return out
+}
+
+var _ sources.Searcher = (*Source)(nil)
+var _ sources.Resolver = (*Source)(nil)

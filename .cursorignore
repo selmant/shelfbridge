@@ -1,0 +1,10 @@
+# Secrets — excluded from Cursor AI indexing and context
+.env
+.env.*
+!.env.example
+
+# Other common credential files
+*.pem
+*.key
+credentials.json
+secrets.json

@@ -1,0 +1,295 @@
+package libgen
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+
+	"github.com/selmant/annaindexer/internal/config"
+	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/annaindexer/internal/sources"
+)
+
+type Source struct {
+	cfg    config.Config
+	client *sources.HTTPClient
+	limit  *sources.RateLimiter
+}
+
+func New(cfg config.Config, client *sources.HTTPClient) *Source {
+	return &Source{
+		cfg:    cfg,
+		client: client,
+		limit:  sources.NewRateLimiter(500 * time.Millisecond),
+	}
+}
+
+func (s *Source) Name() model.SourceName { return model.SourceLibgen }
+
+func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, error) {
+	text := sources.BuildQueryText(q)
+	if text == "" {
+		return nil, nil
+	}
+	s.limit.Wait()
+
+	paths := []string{
+		"/index.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
+		"/search.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
+	}
+
+	for _, mirror := range s.cfg.LibgenMirrors {
+		for _, pathFmt := range paths {
+			u := fmt.Sprintf("%s%s", strings.TrimRight(mirror, "/"), fmt.Sprintf(pathFmt, url.QueryEscape(text)))
+			resp, err := s.client.Get(ctx, u)
+			if err != nil {
+				continue
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode >= 400 {
+				continue
+			}
+			items := ParseSearchHTML(string(body), mirror)
+			if len(items) > 0 {
+				return items, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
+	md5 := strings.ToLower(strings.TrimSpace(remoteKey))
+	var lastErr error
+	for _, mirror := range s.cfg.LibgenDLMirrors {
+		adsURL := fmt.Sprintf("%s/ads.php?md5=%s", strings.TrimRight(mirror, "/"), md5)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, adsURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			lastErr = fmt.Errorf("ads.php HTTP %d", resp.StatusCode)
+			continue
+		}
+		keyed, err := ExtractKeyedGetURL(string(body), adsURL)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return keyed, md5 + ".bin", nil
+	}
+	if lastErr != nil {
+		return "", "", fmt.Errorf("libgen resolve failed for %s: %w", md5, lastErr)
+	}
+	return "", "", fmt.Errorf("libgen resolve failed for %s", md5)
+}
+
+var md5Re = regexp.MustCompile(`(?i)(?:get|ads)\.php\?md5=([a-f0-9]{32})`)
+var sizeRe = regexp.MustCompile(`(?i)([\d.]+)\s*(KB|MB|GB)`)
+var yearRe = regexp.MustCompile(`(\d{4})`)
+
+func ParseSearchHTML(html, mirror string) []model.Release {
+	html = strings.TrimPrefix(html, "\ufeff")
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	if err != nil {
+		return nil
+	}
+
+	var out []model.Release
+	seen := make(map[string]bool)
+
+	parseRow := func(row *goquery.Selection) {
+		md5 := extractMD5(row)
+		if md5 == "" || seen[md5] {
+			return
+		}
+		cells := row.Find("td")
+		if cells.Length() < 6 {
+			return
+		}
+
+		title := extractTitle(cells.First())
+		author := strings.TrimSpace(cells.Eq(1).Text())
+		year := extractYear(cells.Eq(3).Text())
+		lang := strings.TrimSpace(cells.Eq(4).Text())
+		sizeText := strings.TrimSpace(cells.Eq(6).Text())
+		ext := strings.ToLower(strings.TrimSpace(cells.Eq(7).Text()))
+		if ext == "" && cells.Length() > 8 {
+			ext = strings.ToLower(strings.TrimSpace(cells.Eq(8).Text()))
+		}
+		if title == "" {
+			return
+		}
+		if author == "" && cells.Length() > 1 {
+			author = guessAuthor(title, cells.Eq(1).Text())
+		}
+
+		seen[md5] = true
+		out = append(out, model.Release{
+			Source:    model.SourceLibgen,
+			RemoteKey: md5,
+			Title:     title,
+			Author:    author,
+			Year:      year,
+			Language:  normalizeLang(lang),
+			Format:    ext,
+			SizeBytes: parseSize(sizeText),
+			MD5:       md5,
+			InfoURL:   fmt.Sprintf("%s/book/index.php?md5=%s", strings.TrimRight(mirror, "/"), md5),
+			Category:  model.CategoryForFormat(ext),
+		})
+	}
+
+	doc.Find("#tablelibgen tbody tr").Each(func(_ int, row *goquery.Selection) {
+		parseRow(row)
+	})
+	if len(out) > 0 {
+		return out
+	}
+
+	// Legacy layout (table.c)
+	doc.Find("table.c tr").Each(func(i int, row *goquery.Selection) {
+		if i == 0 {
+			return
+		}
+		md5 := extractMD5(row)
+		if md5 == "" || seen[md5] {
+			return
+		}
+		cells := row.Find("td")
+		if cells.Length() < 8 {
+			return
+		}
+		title := strings.TrimSpace(cells.Eq(2).Text())
+		if title == "" {
+			return
+		}
+		seen[md5] = true
+		ext := strings.ToLower(strings.TrimSpace(cells.Eq(7).Text()))
+		out = append(out, model.Release{
+			Source:    model.SourceLibgen,
+			RemoteKey: md5,
+			Title:     title,
+			Author:    strings.TrimSpace(cells.Eq(1).Text()),
+			Year:      strings.TrimSpace(cells.Eq(3).Text()),
+			Language:  normalizeLang(strings.TrimSpace(cells.Eq(4).Text())),
+			Format:    ext,
+			SizeBytes: parseSize(strings.TrimSpace(cells.Eq(6).Text())),
+			MD5:       md5,
+			InfoURL:   fmt.Sprintf("%s/book/index.php?md5=%s", strings.TrimRight(mirror, "/"), md5),
+			Category:  model.CategoryForFormat(ext),
+		})
+	})
+	return out
+}
+
+func extractMD5(row *goquery.Selection) string {
+	var md5 string
+	row.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+		if md5 != "" {
+			return
+		}
+		href, _ := a.Attr("href")
+		if m := md5Re.FindStringSubmatch(href); len(m) >= 2 {
+			md5 = strings.ToLower(m[1])
+		}
+	})
+	return md5
+}
+
+func extractTitle(first *goquery.Selection) string {
+	if t := strings.TrimSpace(first.Find("a[href*='edition.php'] i").First().Text()); t != "" {
+		return cleanTitle(t)
+	}
+	if t := strings.TrimSpace(first.Find("a[href*='edition.php']").First().Text()); t != "" {
+		return cleanTitle(t)
+	}
+	if t := strings.TrimSpace(first.Find("b").First().Text()); t != "" {
+		return cleanTitle(t)
+	}
+	return cleanTitle(first.Text())
+}
+
+func cleanTitle(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.TrimSpace(s)
+	return s
+}
+
+func extractYear(s string) string {
+	if m := yearRe.FindStringSubmatch(s); len(m) >= 2 {
+		return m[1]
+	}
+	return strings.TrimSpace(s)
+}
+
+func guessAuthor(title, col string) string {
+	col = strings.TrimSpace(col)
+	if col == "" {
+		return ""
+	}
+	if strings.Contains(strings.ToLower(col), strings.ToLower(title)) {
+		parts := strings.Split(col, " - ")
+		if len(parts) > 0 {
+			return strings.TrimSpace(parts[0])
+		}
+	}
+	return col
+}
+
+func normalizeLang(lang string) string {
+	lang = strings.TrimSpace(lang)
+	switch strings.ToLower(lang) {
+	case "english":
+		return "en"
+	case "french":
+		return "fr"
+	case "german":
+		return "de"
+	case "spanish":
+		return "es"
+	default:
+		return lang
+	}
+}
+
+func parseSize(s string) int64 {
+	m := sizeRe.FindStringSubmatch(s)
+	if len(m) < 3 {
+		return 0
+	}
+	val, _ := strconv.ParseFloat(m[1], 64)
+	switch strings.ToUpper(m[2]) {
+	case "KB":
+		return int64(val * 1024)
+	case "MB":
+		return int64(val * 1024 * 1024)
+	case "GB":
+		return int64(val * 1024 * 1024 * 1024)
+	}
+	return 0
+}
+
+var _ sources.Searcher = (*Source)(nil)
+var _ sources.Resolver = (*Source)(nil)

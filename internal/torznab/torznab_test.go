@@ -1,0 +1,33 @@
+package torznab
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/selmant/annaindexer/internal/config"
+)
+
+func TestCapsXML(t *testing.T) {
+	out, err := CapsXML("annaindexer-libgen")
+	if err != nil {
+		t.Fatalf("CapsXML: %v", err)
+	}
+	if !strings.Contains(string(out), `<book-search available="yes"`) {
+		t.Fatalf("missing book-search: %s", out)
+	}
+	if !strings.Contains(string(out), `title="annaindexer-libgen"`) {
+		t.Fatalf("missing indexer title: %s", out)
+	}
+}
+
+func TestHandlerUnauthorized(t *testing.T) {
+	cfg := config.Config{APIKey: "secret", PublicBaseURL: "http://127.0.0.1:8787", MaxResults: 100}
+	h := NewHandler(cfg, nil)
+	req := httptest.NewRequest("GET", "/torznab/api?t=caps", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+}
