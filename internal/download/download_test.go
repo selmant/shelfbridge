@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +148,84 @@ func TestBuildTorrentProxyModeHashesFile(t *testing.T) {
 	}
 	if !bytes.Equal(rec.Body.Bytes(), want) {
 		t.Fatal("proxy torrent should hash fetched file, not placeholder zeros")
+	}
+}
+
+func TestServeFileSupportsRange(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefghij"), 10000) // 100k
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if rg := r.Header.Get("Range"); rg == "bytes=0-1023" {
+			w.Header().Set("Content-Range", "bytes 0-1023/100000")
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1024])
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{
+		Source:    model.SourceLibgen,
+		RemoteKey: "abc",
+		Filename:  "book.epub",
+		DirectURL: srv.URL,
+		SizeBytes: int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
+	req.Header.Set("Range", "bytes=0-1023")
+	rec := httptest.NewRecorder()
+	h.ServeFile(rec, req, id)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Body.Bytes(); len(got) != 1024 || !bytes.Equal(got, payload[:1024]) {
+		t.Fatalf("range body len=%d", len(got))
+	}
+	if cr := rec.Header().Get("Content-Range"); cr != "bytes 0-1023/100000" {
+		t.Fatalf("Content-Range = %q", cr)
+	}
+}
+
+func TestServeFileSlicesRangeWhenUpstreamReturnsFullFile(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefghij"), 10000) // 100k
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{
+		Source:    model.SourceLibgen,
+		RemoteKey: "abc",
+		Filename:  "book.epub",
+		DirectURL: srv.URL,
+		SizeBytes: int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
+	req.Header.Set("Range", "bytes=1000-1999")
+	rec := httptest.NewRecorder()
+	h.ServeFile(rec, req, id)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Body.Bytes(); len(got) != 1000 || !bytes.Equal(got, payload[1000:2000]) {
+		t.Fatalf("range body len=%d", len(got))
 	}
 }
 

@@ -71,17 +71,36 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
 	resp, err := h.client.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
 	ct := resp.Header.Get("Content-Type")
+	if resp.StatusCode == http.StatusPartialContent {
+		if ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			w.Header().Set("Content-Range", cr)
+		}
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			w.Header().Set("Content-Length", cl)
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitize(grab.Filename)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, h.cfg.MaxWebseedBytes))
+		return
+	}
 	if err := RejectHTMLResponse(ct, nil); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -105,12 +124,28 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	if len(prefix) > 0 {
 		body = io.MultiReader(bytes.NewReader(prefix), resp.Body)
 	}
+	totalSize := SizeFromHeader(resp.Header)
+	if totalSize <= 0 {
+		totalSize = grab.SizeBytes
+	}
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && totalSize > 0 {
+		ranges, err := parseByteRange(rangeHeader, totalSize)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if err := writeByteRange(w, ranges, totalSize, ct, grab.Filename, body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		}
+		return
+	}
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
 	}
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitize(grab.Filename)))
 	_, _ = io.Copy(w, io.LimitReader(body, h.cfg.MaxWebseedBytes))
 }
