@@ -121,18 +121,15 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 		name = grab.RemoteKey + ".bin"
 	}
 	webseed := h.webseedURL(r, id)
-	var data []byte
-	size := grab.SizeBytes
+	direct, err := h.resolveDirectURL(r, grab)
+	if err != nil {
+		return nil, err
+	}
+	data, size, err := FetchFileData(h.client, direct, h.cfg.MaxWebseedBytes)
+	if err != nil {
+		return nil, err
+	}
 	if h.cfg.WebseedMode == "origin" {
-		direct, err := h.resolveDirectURL(r, grab)
-		if err != nil {
-			return nil, err
-		}
-		var fetchErr error
-		data, size, fetchErr = FetchFileData(h.client, direct, h.cfg.MaxWebseedBytes)
-		if fetchErr != nil {
-			return nil, fetchErr
-		}
 		webseed = direct
 	}
 	return BuildWebseedTorrent(name, webseed, size, data)

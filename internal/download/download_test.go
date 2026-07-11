@@ -108,6 +108,48 @@ func TestServeFileRejectsHTML(t *testing.T) {
 	}
 }
 
+func TestBuildTorrentProxyModeHashesFile(t *testing.T) {
+	payload := []byte("PK\x03\x04fake-epub-bytes-for-torrent")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Minute)
+	id, err := store.Put(PendingGrab{
+		Source:    model.SourceLibgen,
+		RemoteKey: "abc",
+		Filename:  "book.epub",
+		DirectURL: srv.URL,
+		SizeBytes: 1, // wrong on purpose; torrent build should use fetched size
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(config.Config{
+		MaxWebseedBytes: 1 << 20,
+		WebseedMode:     "proxy",
+		APIKey:          "test-key",
+	}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/download/"+id+"?apikey=test-key", nil)
+	req.Host = "annaindexer.test"
+	rec := httptest.NewRecorder()
+	h.ServeDownload(rec, req, id)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	want, err := BuildWebseedTorrent("book.epub", "http://annaindexer.test/file/"+id+"?apikey=test-key", int64(len(payload)), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), want) {
+		t.Fatal("proxy torrent should hash fetched file, not placeholder zeros")
+	}
+}
+
 func TestServeFilePassesBinary(t *testing.T) {
 	payload := []byte("PK\x03\x04fake-epub-bytes")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
