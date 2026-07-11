@@ -62,23 +62,26 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
-	if !torznab.CheckAPIKey(r, s.cfg.APIKey) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	id := parseFileID(strings.TrimPrefix(r.URL.Path, "/file/"))
+	id, pathKey := parseFilePath(strings.TrimPrefix(r.URL.Path, "/file/"))
 	if id == "" {
 		http.NotFound(w, r)
+		return
+	}
+	if pathKey != s.cfg.APIKey && !torznab.CheckAPIKey(r, s.cfg.APIKey) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	s.dl.ServeFile(w, r, id)
 }
 
-func parseFileID(raw string) string {
+func parseFilePath(raw string) (id, pathKey string) {
 	raw = strings.Trim(raw, "/")
 	if raw == "" {
-		return ""
+		return "", ""
 	}
-	id, _, _ := strings.Cut(raw, "/")
-	return id
+	parts := strings.Split(raw, "/")
+	if len(parts) >= 3 {
+		return parts[1], parts[0]
+	}
+	return parts[0], ""
 }

@@ -197,11 +197,11 @@ func (h *Handler) webseedURL(r *http.Request, id, filename string) string {
 		name = "download.bin"
 	}
 	return fmt.Sprintf(
-		"%s/file/%s/%s?apikey=%s",
+		"%s/file/%s/%s/%s",
 		strings.TrimRight(base, "/"),
+		url.PathEscape(h.cfg.APIKey),
 		url.PathEscape(id),
 		url.PathEscape(name),
-		url.QueryEscape(h.cfg.APIKey),
 	)
 }
 

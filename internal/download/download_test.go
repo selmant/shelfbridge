@@ -142,7 +142,7 @@ func TestBuildTorrentProxyModeHashesFile(t *testing.T) {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	want, err := BuildWebseedTorrent("book.epub", "http://annaindexer.test/file/"+id+"/book.epub?apikey=test-key", int64(len(payload)), payload)
+	want, err := BuildWebseedTorrent("book.epub", "http://annaindexer.test/file/test-key/"+id+"/book.epub", int64(len(payload)), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
