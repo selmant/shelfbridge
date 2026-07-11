@@ -13,7 +13,7 @@ import (
 )
 
 // emptySearchFallback is used when Prowlarr/*arr test indexers with a blank query.
-const emptySearchFallback = "the"
+const emptySearchFallback = "test"
 
 type Handler struct {
 	cfg    config.Config
