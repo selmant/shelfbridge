@@ -12,6 +12,9 @@ import (
 	"github.com/selmant/annaindexer/internal/sources"
 )
 
+// emptySearchFallback is used when Prowlarr/*arr test indexers with a blank query.
+const emptySearchFallback = "the"
+
 type Handler struct {
 	cfg    config.Config
 	engine *search.Engine
@@ -61,6 +64,9 @@ func (h *Handler) serveSearch(w http.ResponseWriter, r *http.Request) {
 		Title:    strings.TrimSpace(r.URL.Query().Get("title")),
 		Author:   strings.TrimSpace(r.URL.Query().Get("author")),
 		Category: ParseCategory(r.URL.Query().Get("cat")),
+	}
+	if q.Text == "" && q.Title == "" && q.Author == "" {
+		q.Text = emptySearchFallback
 	}
 	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 {
 		q.Limit = limit
