@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -155,7 +156,7 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 	if name == "" {
 		name = grab.RemoteKey + ".bin"
 	}
-	webseed := h.webseedURL(r, id)
+	webseed := h.webseedURL(r, id, name)
 	direct, err := h.resolveDirectURL(r, grab)
 	if err != nil {
 		return nil, err
@@ -182,7 +183,7 @@ func (h *Handler) resolveDirectURL(r *http.Request, grab PendingGrab) (string, e
 	return url, err
 }
 
-func (h *Handler) webseedURL(r *http.Request, id string) string {
+func (h *Handler) webseedURL(r *http.Request, id, filename string) string {
 	base := h.cfg.PublicBaseURL
 	if base == "" {
 		scheme := "http"
@@ -191,7 +192,17 @@ func (h *Handler) webseedURL(r *http.Request, id string) string {
 		}
 		base = fmt.Sprintf("%s://%s", scheme, r.Host)
 	}
-	return fmt.Sprintf("%s/file/%s?apikey=%s", strings.TrimRight(base, "/"), id, h.cfg.APIKey)
+	name := sanitize(filename)
+	if name == "" {
+		name = "download.bin"
+	}
+	return fmt.Sprintf(
+		"%s/file/%s/%s?apikey=%s",
+		strings.TrimRight(base, "/"),
+		url.PathEscape(id),
+		url.PathEscape(name),
+		url.QueryEscape(h.cfg.APIKey),
+	)
 }
 
 func sanitize(name string) string {

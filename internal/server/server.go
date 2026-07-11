@@ -66,11 +66,19 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/file/")
-	id = strings.Trim(id, "/")
+	id := parseFileID(strings.TrimPrefix(r.URL.Path, "/file/"))
 	if id == "" {
 		http.NotFound(w, r)
 		return
 	}
 	s.dl.ServeFile(w, r, id)
+}
+
+func parseFileID(raw string) string {
+	raw = strings.Trim(raw, "/")
+	if raw == "" {
+		return ""
+	}
+	id, _, _ := strings.Cut(raw, "/")
+	return id
 }
