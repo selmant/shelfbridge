@@ -9,19 +9,19 @@ import (
 
 var ebookFormatOrder = map[string]int{
 	"epub": 100,
-	"azw3": 90,
-	"mobi": 80,
-	"fb2":  70,
-	"djvu": 60,
-	"pdf":  50,
+	"azw3": 40,
+	"mobi": 35,
+	"fb2":  30,
+	"djvu": 25,
+	"pdf":  20,
 }
 
 var audioFormatOrder = map[string]int{
-	"m4b": 100,
-	"mp3": 90,
+	"m4b":  100,
+	"mp3":  90,
 	"flac": 80,
-	"aac": 70,
-	"ogg": 60,
+	"aac":  70,
+	"ogg":  60,
 }
 
 var sourceOrder = map[model.SourceName]int{
@@ -34,10 +34,15 @@ var sourceOrder = map[model.SourceName]int{
 func Sort(items []model.Release) {
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
-		as := formatScore(a.Format)
-		bs := formatScore(b.Format)
+		as := isSplit(a)
+		bs := isSplit(b)
 		if as != bs {
-			return as > bs
+			return !as
+		}
+		afs := formatScore(a.Format)
+		bfs := formatScore(b.Format)
+		if afs != bfs {
+			return afs > bfs
 		}
 		if a.SizeBytes != b.SizeBytes {
 			return a.SizeBytes > b.SizeBytes
@@ -47,6 +52,10 @@ func Sort(items []model.Release) {
 		}
 		return a.DisplayName() < b.DisplayName()
 	})
+}
+
+func isSplit(r model.Release) bool {
+	return IsSplitRelease(r)
 }
 
 func formatScore(format string) int {

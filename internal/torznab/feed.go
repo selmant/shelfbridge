@@ -104,6 +104,9 @@ func buildItem(baseURL, apiKey string, item search.IndexedRelease) Item {
 	if rel.Magnet != "" {
 		attrs = append(attrs, Attr{Name: "magneturl", Value: rel.Magnet})
 	}
+	if rel.Grabs > 0 {
+		attrs = append(attrs, Attr{Name: "grabs", Value: strconv.Itoa(rel.Grabs)})
+	}
 
 	infoURL := rel.InfoURL
 	if infoURL == "" {

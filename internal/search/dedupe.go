@@ -10,7 +10,7 @@ func Dedupe(items []model.Release) []model.Release {
 	for _, item := range items {
 		key := item.Fingerprint()
 		if idx, ok := seen[key]; ok {
-			if score(item) > score(out[idx]) {
+			if dedupeScore(item) > dedupeScore(out[idx]) {
 				out[idx] = item
 			}
 			continue
@@ -21,7 +21,7 @@ func Dedupe(items []model.Release) []model.Release {
 	return out
 }
 
-func score(r model.Release) int {
+func dedupeScore(r model.Release) int {
 	s := formatScore(r.Format)
 	if r.Magnet != "" {
 		s += 100

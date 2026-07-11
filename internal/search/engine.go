@@ -82,6 +82,9 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 
 	merged = Dedupe(merged)
 	Sort(merged)
+	if q.AutoGrab {
+		merged = FilterForAutoGrab(merged)
+	}
 	if len(merged) > q.Limit {
 		merged = merged[:q.Limit]
 	}

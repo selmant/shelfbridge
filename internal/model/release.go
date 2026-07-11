@@ -35,6 +35,7 @@ type Release struct {
 	Magnet    string
 	InfoURL   string
 	Category  Category
+	Grabs     int // popularity proxy: AA download totals, libgen mirror count, etc.
 }
 
 func (r Release) Fingerprint() string {

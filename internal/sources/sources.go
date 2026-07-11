@@ -12,6 +12,7 @@ type Query struct {
 	Title    string
 	Limit    int
 	Category model.Category
+	AutoGrab bool // t=book: only return releases suitable for automatic download
 }
 
 type Searcher interface {

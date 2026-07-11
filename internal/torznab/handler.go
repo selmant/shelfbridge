@@ -73,6 +73,7 @@ func (h *Handler) serveSearch(w http.ResponseWriter, r *http.Request) {
 	} else {
 		q.Limit = h.cfg.MaxResults
 	}
+	q.AutoGrab = searchType == "book"
 
 	items := h.engine.Search(r.Context(), q)
 	out, err := FeedXML(h.cfg.PublicBaseURL, h.cfg.APIKey, h.cfg.IndexerName, items)

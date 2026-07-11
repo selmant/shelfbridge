@@ -146,6 +146,7 @@ func ParseSearchHTML(html, mirror string) []model.Release {
 		}
 
 		seen[md5] = true
+		mirrors := countMirrorLinks(cells.Last())
 		out = append(out, model.Release{
 			Source:    model.SourceLibgen,
 			RemoteKey: md5,
@@ -156,6 +157,7 @@ func ParseSearchHTML(html, mirror string) []model.Release {
 			Format:    ext,
 			SizeBytes: parseSize(sizeText),
 			MD5:       md5,
+			Grabs:     mirrors,
 			InfoURL:   fmt.Sprintf("%s/book/index.php?md5=%s", strings.TrimRight(mirror, "/"), md5),
 			Category:  model.CategoryForFormat(ext),
 		})
@@ -197,6 +199,7 @@ func ParseSearchHTML(html, mirror string) []model.Release {
 			Format:    ext,
 			SizeBytes: parseSize(strings.TrimSpace(cells.Eq(6).Text())),
 			MD5:       md5,
+			Grabs:     countMirrorLinks(cells.Last()),
 			InfoURL:   fmt.Sprintf("%s/book/index.php?md5=%s", strings.TrimRight(mirror, "/"), md5),
 			Category:  model.CategoryForFormat(ext),
 		})
@@ -272,6 +275,20 @@ func normalizeLang(lang string) string {
 	default:
 		return lang
 	}
+}
+
+func countMirrorLinks(cell *goquery.Selection) int {
+	if cell == nil || cell.Length() == 0 {
+		return 0
+	}
+	if n := cell.Find("a").Length(); n > 0 {
+		return n
+	}
+	text := strings.TrimSpace(cell.Text())
+	if text == "" {
+		return 0
+	}
+	return len(strings.Fields(text))
 }
 
 func parseSize(s string) int64 {
