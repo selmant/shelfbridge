@@ -3,7 +3,7 @@ package sources
 import (
 	"context"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 type Query struct {

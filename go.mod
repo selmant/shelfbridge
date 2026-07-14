@@ -1,4 +1,4 @@
-module github.com/selmant/annaindexer
+module github.com/selmant/shelfbridge
 
 go 1.26.4
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -39,16 +40,16 @@ func BuildWebseedTorrent(name, webseedURL string, size int64, data []byte) ([]by
 	}
 
 	info := map[string]any{
-		"name":        name,
-		"length":      size,
+		"name":         name,
+		"length":       size,
 		"piece length": pieceLength,
-		"pieces":      pieces,
+		"pieces":       pieces,
 	}
 	root := map[string]any{
-		"announce":  "udp://tracker.annaindexer.local:6969/announce",
-		"info":      info,
-		"url-list":  []string{webseedURL},
-		"created by": "annaindexer",
+		"announce":   "udp://tracker.shelfbridge.local:6969/announce",
+		"info":       info,
+		"url-list":   []string{webseedURL},
+		"created by": "shelfbridge",
 	}
 	return encodeDict(root)
 }
@@ -159,9 +160,10 @@ func sortStrings(keys []string) {
 
 func SizeFromHeader(h http.Header) int64 {
 	if cl := strings.TrimSpace(h.Get("Content-Length")); cl != "" {
-		var n int64
-		fmt.Sscanf(cl, "%d", &n)
-		return n
+		n, err := strconv.ParseInt(cl, 10, 64)
+		if err == nil && n >= 0 {
+			return n
+		}
 	}
 	return 0
 }

@@ -23,7 +23,7 @@ search_book() {
     --data-urlencode "limit=5" \
     --data-urlencode "apikey=$API_KEY" \
     | rg -o '<response[^>]+>|<title>[^<]+</title>|source=[^<]+' \
-    | rg -v '<title>annaindexer</title>' \
+    | rg -v '<title>shelfbridge</title>' \
     | head -6
   echo
 }

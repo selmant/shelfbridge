@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 var splitReleaseRe = regexp.MustCompile(`(?i)(?:\bpart\s*\d|\bpart\s*(?:one|two|three|1|2|3)\b|\d\s*/\s*\d|\b\d+\s+of\s+\d+\b|\bvol\.?\s*\d+\s*of\s*\d|part\s*\d-\d|\(\s*part\s*\d)`)

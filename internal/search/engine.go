@@ -6,11 +6,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/download"
-	"github.com/selmant/annaindexer/internal/metrics"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/sources"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/download"
+	"github.com/selmant/shelfbridge/internal/metrics"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 type IndexedRelease struct {
@@ -19,8 +19,8 @@ type IndexedRelease struct {
 }
 
 type Engine struct {
-	cfg    config.Config
-	store  *download.Store
+	cfg      config.Config
+	store    *download.Store
 	registry sources.Registry
 }
 

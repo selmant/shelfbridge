@@ -1,13 +1,13 @@
 services:
-  annaindexer-libgen:
+  shelfbridge-libgen:
     build: ..
     ports:
       - "8787:8787"
     environment:
-      INDEXER_NAME: annaindexer-libgen
+      INDEXER_NAME: shelfbridge-libgen
       LISTEN_ADDR: :8787
-      API_KEY: changeme
-      PUBLIC_BASE_URL: http://annaindexer-libgen:8787
+      API_KEY: ${API_KEY:?Set API_KEY before starting the stack}
+      PUBLIC_BASE_URL: http://shelfbridge-libgen:8787
       WEBSEED_MODE: proxy
       SOURCE_LIBGEN: "true"
       SOURCE_ANNAS: "false"
@@ -15,16 +15,25 @@ services:
       LIBGEN_MIRRORS: https://libgen.li,https://libgen.gl
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
-  annaindexer-annas:
+  shelfbridge-annas:
     build: ..
     ports:
       - "8788:8788"
     environment:
-      INDEXER_NAME: annaindexer-annas
+      INDEXER_NAME: shelfbridge-annas
       LISTEN_ADDR: :8788
-      API_KEY: changeme
-      PUBLIC_BASE_URL: http://annaindexer-annas:8788
+      API_KEY: ${API_KEY:?Set API_KEY before starting the stack}
+      PUBLIC_BASE_URL: http://shelfbridge-annas:8788
       WEBSEED_MODE: proxy
       SOURCE_LIBGEN: "false"
       SOURCE_ANNAS: "true"
@@ -33,3 +42,12 @@ services:
       ANNAS_DOMAIN: annas-archive.gl
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8788/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

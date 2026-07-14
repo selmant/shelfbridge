@@ -1,12 +1,13 @@
-FROM golang:1.22-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /annaindexer ./cmd/annaindexer
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /shelfbridge ./cmd/shelfbridge
 
-FROM alpine:3.20
+FROM alpine:3.22
 RUN apk add --no-cache ca-certificates
-COPY --from=build /annaindexer /usr/local/bin/annaindexer
+USER 65532:65532
+COPY --from=build /shelfbridge /usr/local/bin/shelfbridge
 EXPOSE 8787
-ENTRYPOINT ["/usr/local/bin/annaindexer"]
+ENTRYPOINT ["/usr/local/bin/shelfbridge"]

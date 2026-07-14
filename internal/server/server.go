@@ -6,10 +6,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/download"
-	"github.com/selmant/annaindexer/internal/search"
-	"github.com/selmant/annaindexer/internal/torznab"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/download"
+	"github.com/selmant/shelfbridge/internal/search"
+	"github.com/selmant/shelfbridge/internal/torznab"
 )
 
 type Server struct {
@@ -29,10 +29,12 @@ func New(cfg config.Config, engine *search.Engine, dl *download.Handler) *Server
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		setSecurityHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		setSecurityHeaders(w)
 		if !s.cfg.Ready() {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
@@ -40,11 +42,24 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready"))
 	})
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/metrics", withSecurityHeaders(promhttp.Handler()))
 	mux.Handle("/torznab/api", s.torznab)
 	mux.HandleFunc("/download/", s.handleDownload)
 	mux.HandleFunc("/file/", s.handleFile)
-	return mux
+	return withSecurityHeaders(mux)
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {

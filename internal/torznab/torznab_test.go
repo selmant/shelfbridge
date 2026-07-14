@@ -5,18 +5,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/selmant/annaindexer/internal/config"
+	"github.com/selmant/shelfbridge/internal/config"
 )
 
 func TestCapsXML(t *testing.T) {
-	out, err := CapsXML("annaindexer-libgen")
+	out, err := CapsXML("shelfbridge-libgen")
 	if err != nil {
 		t.Fatalf("CapsXML: %v", err)
 	}
 	if !strings.Contains(string(out), `<book-search available="yes"`) {
 		t.Fatalf("missing book-search: %s", out)
 	}
-	if !strings.Contains(string(out), `title="annaindexer-libgen"`) {
+	if !strings.Contains(string(out), `title="shelfbridge-libgen"`) {
 		t.Fatalf("missing indexer title: %s", out)
 	}
 }

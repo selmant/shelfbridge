@@ -3,10 +3,10 @@ package torznab
 import "encoding/xml"
 
 type Caps struct {
-	XMLName xml.Name `xml:"caps"`
-	Server  Server   `xml:"server"`
-	Limits  Limits   `xml:"limits"`
-	Searching Searching `xml:"searching"`
+	XMLName    xml.Name   `xml:"caps"`
+	Server     Server     `xml:"server"`
+	Limits     Limits     `xml:"limits"`
+	Searching  Searching  `xml:"searching"`
 	Categories Categories `xml:"categories"`
 }
 
@@ -42,10 +42,10 @@ type Category struct {
 
 func CapsXML(indexerName string) ([]byte, error) {
 	if indexerName == "" {
-		indexerName = "annaindexer"
+		indexerName = "shelfbridge"
 	}
 	caps := Caps{
-		Server: Server{Title: indexerName, Version: "1.0"},
+		Server: Server{Title: indexerName, Version: "0.1"},
 		Limits: Limits{Max: 100, Default: 100},
 		Searching: Searching{
 			Search:     SearchMode{Available: "yes", SupportedParams: "q,cat,limit"},

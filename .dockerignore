@@ -1,0 +1,9 @@
+.git
+.github
+.env
+.env.*
+tmp
+shelfbridge
+*.log
+README.md
+docs

@@ -44,7 +44,7 @@ func Load() (Config, error) {
 		PublicBaseURL:    strings.TrimRight(envOr("PUBLIC_BASE_URL", "http://127.0.0.1:8787"), "/"),
 		SearchTimeout:    envDuration("SEARCH_TIMEOUT", 15*time.Second),
 		DownloadTTL:      envDuration("DOWNLOAD_TTL", time.Hour),
-		HTTPUserAgent:    envOr("HTTP_USER_AGENT", "annaindexer/0.1"),
+		HTTPUserAgent:    envOr("HTTP_USER_AGENT", "shelfbridge/0.1"),
 		HTTPProxy:        strings.TrimSpace(os.Getenv("HTTP_PROXY")),
 		MaxResults:       envInt("MAX_RESULTS", 100),
 		MaxWebseedBytes:  int64(envInt("MAX_WEBSEED_BYTES", 524288000)),
@@ -70,6 +70,21 @@ func Load() (Config, error) {
 	if cfg.WebseedMode != "proxy" && cfg.WebseedMode != "origin" {
 		return Config{}, fmt.Errorf("WEBSEED_MODE must be proxy or origin")
 	}
+	if cfg.SearchTimeout <= 0 {
+		return Config{}, fmt.Errorf("SEARCH_TIMEOUT must be positive")
+	}
+	if cfg.DownloadTTL <= 0 {
+		return Config{}, fmt.Errorf("DOWNLOAD_TTL must be positive")
+	}
+	if cfg.MaxResults <= 0 {
+		return Config{}, fmt.Errorf("MAX_RESULTS must be positive")
+	}
+	if cfg.MaxWebseedBytes <= 0 {
+		return Config{}, fmt.Errorf("MAX_WEBSEED_BYTES must be positive")
+	}
+	if err := validateHTTPURL("PUBLIC_BASE_URL", cfg.PublicBaseURL); err != nil {
+		return Config{}, err
+	}
 	if cfg.AnnasDomain == "" && len(cfg.AnnasMirrors) > 0 {
 		if u, err := url.Parse(cfg.AnnasMirrors[0]); err == nil && u.Host != "" {
 			cfg.AnnasDomain = u.Host
@@ -84,16 +99,27 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+func validateHTTPURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("%s must be an absolute http(s) URL", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain credentials", name)
+	}
+	return nil
+}
+
 func defaultIndexerName(cfg Config) string {
 	switch {
 	case cfg.SourceLibgen && !cfg.SourceAnnas && !cfg.SourceZLib:
-		return "annaindexer-libgen"
+		return "shelfbridge-libgen"
 	case cfg.SourceAnnas && !cfg.SourceLibgen && !cfg.SourceZLib:
-		return "annaindexer-annas"
+		return "shelfbridge-annas"
 	case cfg.SourceZLib && !cfg.SourceLibgen && !cfg.SourceAnnas:
-		return "annaindexer-zlib"
+		return "shelfbridge-zlib"
 	default:
-		return "annaindexer"
+		return "shelfbridge"
 	}
 }
 

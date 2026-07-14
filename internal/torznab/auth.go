@@ -1,6 +1,7 @@
 package torznab
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -10,5 +11,6 @@ func CheckAPIKey(r *http.Request, expected string) bool {
 	if key == "" {
 		key = strings.TrimSpace(r.Header.Get("X-Api-Key"))
 	}
-	return key != "" && key == expected
+	expected = strings.TrimSpace(expected)
+	return key != "" && expected != "" && subtle.ConstantTimeCompare([]byte(key), []byte(expected)) == 1
 }

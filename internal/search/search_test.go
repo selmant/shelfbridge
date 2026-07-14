@@ -3,7 +3,7 @@ package search
 import (
 	"testing"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 func TestDedupePrefersMagnet(t *testing.T) {

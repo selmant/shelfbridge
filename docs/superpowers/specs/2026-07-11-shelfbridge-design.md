@@ -1,14 +1,14 @@
-# AnnaIndexer Design Spec
+# ShelfBridge Design Spec
 
 Date: 2026-07-11
 
 ## Summary
 
-AnnaIndexer is a Go Torznab bridge that searches Libgen, Anna's Archive, and Z-Library on demand and exposes results to Prowlarr and Bindery. Usenet/Newznab is out of scope.
+ShelfBridge is a Go Torznab bridge that searches Libgen, Anna's Archive, and Z-Library on demand and exposes results to Prowlarr and Bindery. Usenet/Newznab is out of scope.
 
 ## Architecture
 
-Live-search proxy with parallel source adapters, normalized dedupe/ranking, Torznab RSS output, and in-memory TTL download IDs. Magnets pass through directly; direct downloads are served via proxy webseed torrents so qBittorrent only needs to reach AnnaIndexer.
+Live-search proxy with parallel source adapters, normalized dedupe/ranking, Torznab RSS output, and in-memory TTL download IDs. Magnets pass through directly; direct downloads are served via proxy webseed torrents so qBittorrent only needs to reach ShelfBridge.
 
 ## Integration
 

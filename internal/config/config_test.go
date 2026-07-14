@@ -39,7 +39,7 @@ func TestDefaultIndexerName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.IndexerName != "annaindexer-libgen" {
+	if cfg.IndexerName != "shelfbridge-libgen" {
 		t.Fatalf("IndexerName = %q", cfg.IndexerName)
 	}
 }

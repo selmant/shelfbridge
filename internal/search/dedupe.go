@@ -1,7 +1,7 @@
 package search
 
 import (
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 func Dedupe(items []model.Release) []model.Release {

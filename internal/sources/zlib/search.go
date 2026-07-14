@@ -15,9 +15,9 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/sources"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 type Source struct {

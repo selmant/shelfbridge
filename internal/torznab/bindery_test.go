@@ -5,12 +5,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/download"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/search"
-	"github.com/selmant/annaindexer/internal/sources"
-	"github.com/selmant/annaindexer/internal/sources/stub"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/download"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/search"
+	"github.com/selmant/shelfbridge/internal/sources"
+	"github.com/selmant/shelfbridge/internal/sources/stub"
 )
 
 func TestBinderyStyleBookSearch(t *testing.T) {
@@ -56,7 +56,7 @@ func TestBinderyStyleBookSearch(t *testing.T) {
 }
 
 func TestCapsHasBookSearch(t *testing.T) {
-	out, err := CapsXML("annaindexer")
+	out, err := CapsXML("shelfbridge")
 	if err != nil {
 		t.Fatal(err)
 	}

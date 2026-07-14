@@ -7,22 +7,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 var ErrNotFound = errors.New("download id not found")
 
 type PendingGrab struct {
-	Source      model.SourceName
-	RemoteKey   string
-	Title       string
-	Author      string
-	Format      string
-	SizeBytes   int64
-	Magnet      string
-	Filename    string
-	DirectURL   string
-	Expires     time.Time
+	Source    model.SourceName
+	RemoteKey string
+	Title     string
+	Author    string
+	Format    string
+	SizeBytes int64
+	Magnet    string
+	Filename  string
+	DirectURL string
+	Expires   time.Time
 }
 
 type Store struct {
@@ -45,19 +45,33 @@ func (s *Store) Put(grab PendingGrab) (string, error) {
 	}
 	grab.Expires = time.Now().Add(s.ttl)
 	s.mu.Lock()
+	s.removeExpiredLocked(time.Now())
 	s.data[id] = grab
 	s.mu.Unlock()
 	return id, nil
 }
 
 func (s *Store) Get(id string) (PendingGrab, error) {
-	s.mu.RLock()
+	now := time.Now()
+	s.mu.Lock()
 	grab, ok := s.data[id]
-	s.mu.RUnlock()
-	if !ok || time.Now().After(grab.Expires) {
+	if !ok || now.After(grab.Expires) {
+		if ok {
+			delete(s.data, id)
+		}
+		s.mu.Unlock()
 		return PendingGrab{}, ErrNotFound
 	}
+	s.mu.Unlock()
 	return grab, nil
+}
+
+func (s *Store) removeExpiredLocked(now time.Time) {
+	for id, grab := range s.data {
+		if now.After(grab.Expires) {
+			delete(s.data, id)
+		}
+	}
 }
 
 func (s *Store) SetDirectURL(id, url string) error {

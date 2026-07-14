@@ -12,10 +12,10 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/sources"
-	"github.com/selmant/annaindexer/internal/sources/libgen"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/sources"
+	"github.com/selmant/shelfbridge/internal/sources/libgen"
 )
 
 type Source struct {

@@ -1,145 +1,111 @@
-# AnnaIndexer
+# ShelfBridge
 
-Torznab bridge for Libgen, Anna's Archive, and Z-Library. Add it to Prowlarr as a Generic Torznab indexer; Bindery can sync it from there.
+ShelfBridge is a small Go service that exposes ebook and audiobook sources through the [Torznab](https://torznab.github.io/) API. It is designed for Prowlarr, *arr clients, and Bindery, and returns magnets or webseed `.torrent` files for upstream downloads.
 
-## Features
+It searches LibGen, Anna's Archive, and Z-Library in parallel, normalizes and ranks the results, and exposes Prometheus metrics. Source mirrors are external services and may change or be unavailable.
 
-- Parallel search across Libgen, Anna's Archive, and Z-Library
-- Torznab `caps`, `search`, and `book` endpoints
-- Magnet links when available
-- Direct downloads exposed as webseed `.torrent` files (proxy mode)
-- Prometheus metrics at `/metrics`
+## Important use and legal notice
+
+You are responsible for complying with the laws, licenses, terms of service, and network policies that apply to you and to every source you configure. ShelfBridge does not host a catalog or grant permission to download copyrighted material. Use it only with sources and content you are authorized to access.
 
 ## Quick start
 
+Requirements: Go 1.26.4 or newer in the Go 1.26 series.
+
 ```bash
 cp .env.example .env
-# edit API_KEY and mirrors
-
-export $(grep -v '^#' .env | xargs)
-go run ./cmd/annaindexer
+# Set API_KEY to a long random value, then review the source mirrors.
+set -a && source .env && set +a
+go run ./cmd/shelfbridge
 ```
 
-Or with Docker (split indexers):
+The default endpoint is `http://127.0.0.1:8787/torznab/api`. Check the process with:
 
 ```bash
-docker compose -f deploy/docker-compose.yml up --build
+curl http://127.0.0.1:8787/health
+curl "http://127.0.0.1:8787/torznab/api?t=caps&apikey=$API_KEY"
 ```
 
-- **Libgen:** `http://127.0.0.1:8787/torznab/api`
-- **Anna's Archive:** `http://127.0.0.1:8788/torznab/api`
+### Docker Compose
 
-### Split indexers (recommended)
-
-Libgen and Anna's Archive behave differently (resolve paths, failure rates). Run two instances:
+The included Compose file runs separate LibGen and Anna's Archive indexers:
 
 ```bash
-cp .env.example .env   # shared API_KEY + mirrors
-chmod +x scripts/run-split.sh
-./scripts/run-split.sh
+export API_KEY="$(openssl rand -hex 32)"
+docker compose -f deploy/docker-compose.yml up --build -d
 ```
 
-Or run one at a time:
+They listen on ports `8787` and `8788`. The Compose example runs as a non-root, read-only container and requires `API_KEY` to be set; replace the example mirrors with sources you are allowed to use.
 
-```bash
-set -a && source .env && source deploy/env.libgen.example && set +a
-go run ./cmd/annaindexer   # :8787
+## Prowlarr and Bindery
 
-set -a && source .env && source deploy/env.annas.example && set +a
-go run ./cmd/annaindexer   # :8788
-```
+Add a **Generic Torznab** indexer with one of these URLs:
 
-| Instance | Port | Env overlay |
-|----------|------|-------------|
-| `annaindexer-libgen` | 8787 | `deploy/env.libgen.example` |
-| `annaindexer-annas` | 8788 | `deploy/env.annas.example` |
+| Instance | URL | Category |
+| --- | --- | --- |
+| LibGen | `http://127.0.0.1:8787/torznab/api` | `7020` (EBook) |
+| Anna's Archive | `http://127.0.0.1:8788/torznab/api` | `7020` (EBook) |
 
-Add **two** Torznab indexers in Prowlarr/qBittorrent (same `API_KEY`, different URLs).
-
-## Prowlarr setup
-
-1. Settings → Indexers → Add → **Generic Torznab** (twice if split)
-2. Libgen URL: `http://annaindexer-libgen:8787/torznab/api` (or `:8788` for Anna's)
-3. API Key: same as `API_KEY`
-4. Categories: enable **7020** (EBook) and optionally **3030** (Audiobook)
-5. Test and save
-
-## Bindery setup
-
-Bindery searches ebook indexers via **Torznab `t=book`** with separate `title` + `author` and category **`7020`** (not the broad `7000` parent). AnnaIndexer matches that flow.
-
-1. **Via Prowlarr (recommended):** add annaindexer to Prowlarr, then Bindery → Settings → Indexers → Prowlarr sync.
-2. **Direct Torznab:** Settings → Indexers → Add → Torznab URL `http://annaindexer:8787/torznab/api`, API key, categories **`7020`**.
-3. Set qBittorrent as download client for torrent results from this indexer.
-
-### What Bindery sends (tier 1)
-
-```
-GET /torznab/api?t=book&title=Dune&author=Frank+Herbert&cat=7020&limit=100&apikey=...
-```
-
-Fallback tiers use `t=search&q=...` with the same `cat=7020`.
-
-### Verified example searches
-
-These return relevant EPUB hits when `ANNAS_DOMAIN=annas-archive.gl` is reachable:
-
-| Title | Author |
-|-------|--------|
-| Dune | Frank Herbert |
-| The Name of the Wind | Patrick Rothfuss |
-| 1984 | George Orwell |
-| Twenty Thousand Leagues Under the Sea | Jules Verne |
-
-Quick local check:
-
-```bash
-source .env
-./scripts/test-searches.sh
-```
-
-Or manually:
-
-```bash
-curl -s "http://127.0.0.1:8787/torznab/api?t=book&title=Dune&author=Frank%20Herbert&cat=7020&apikey=$API_KEY" | rg '<title>|total='
-```
-
-### Prowlarr indexer settings
-
-- **Categories:** only `7020` (Bindery drops parent `7000` anyway)
-- **Test:** caps + search should succeed
-- **Seed ratio:** optional; Bindery can read Prowlarr seed criteria on sync
+Use the same `API_KEY` configured for the service. Enable `3030` as well if you want audiobook results. For Bindery, use `t=book` with separate `title` and `author` parameters; ShelfBridge supports that flow and automatically creates short-lived download IDs.
 
 ## Configuration
 
-See `.env.example` for all options. Key variables:
+All settings are environment variables. `.env.example` contains a complete safe template.
 
-| Variable | Description |
-|----------|-------------|
-| `API_KEY` | Required Torznab auth key |
-| `INDEXER_NAME` | Torznab caps title (default: derived from enabled `SOURCE_*`) |
-| `PUBLIC_BASE_URL` | Base URL qBittorrent uses for webseed proxy (`/file/{id}`) |
-| `WEBSEED_MODE` | `proxy` (default) or `origin` |
-| `LIBGEN_MIRRORS` | Comma-separated Libgen search mirrors |
-| `ANNAS_DOMAIN` | Anna's Archive hostname (e.g. `annas-archive.gl`) |
-| `ZLIB_EMAIL` / `ZLIB_PASSWORD` | Z-Library API login (recommended over HTML scrape) |
-| `ZLIB_URL` | Z-Library API base URL |
-| `ZLIB_COOKIE` | Optional cookie for Z-Library mirror |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `API_KEY` | required | Shared Torznab and download authentication secret |
+| `LISTEN_ADDR` | `:8787` | HTTP listen address |
+| `PUBLIC_BASE_URL` | `http://127.0.0.1:8787` | URL reachable by the torrent client for proxy webseeds |
+| `WEBSEED_MODE` | `proxy` | `proxy` keeps downloads behind ShelfBridge; `origin` exposes the upstream URL |
+| `SOURCE_LIBGEN` | `true` | Enable the LibGen adapter |
+| `SOURCE_ANNAS` | `true` | Enable the Anna's Archive adapter |
+| `SOURCE_ZLIB` | `true` | Enable the Z-Library adapter |
+| `LIBGEN_MIRRORS` | see template | Comma-separated search mirrors |
+| `LIBGEN_DL_MIRRORS` | see template | Comma-separated download mirrors |
+| `ANNAS_DOMAIN` | derived | Anna's Archive hostname used for searches |
+| `ZLIB_EMAIL` / `ZLIB_PASSWORD` | empty | Optional Z-Library API credentials |
+| `ZLIB_COOKIE` | empty | Optional cookie for a Z-Library mirror |
+| `SEARCH_TIMEOUT` | `15s` | Per-search upstream timeout |
+| `DOWNLOAD_TTL` | `1h` | Lifetime of in-memory download IDs |
+| `MAX_RESULTS` | `100` | Maximum results returned per request |
+| `MAX_WEBSEED_BYTES` | `524288000` | Maximum upstream file size proxied or hashed |
+
+The service fails fast for missing or invalid required values. Do not commit `.env`, credentials, or cookies.
 
 ## Endpoints
 
-| Path | Purpose |
-|------|---------|
-| `/torznab/api?t=caps` | Capabilities |
-| `/torznab/api?t=search&q=...` | Search |
-| `/download/{id}` | Grab torrent/magnet |
-| `/file/{id}` | Proxied file stream (webseed) |
-| `/health` | Liveness |
-| `/ready` | Readiness |
-| `/metrics` | Prometheus |
+| Path | Authentication | Purpose |
+| --- | --- | --- |
+| `/torznab/api?t=caps` | API key | Torznab capabilities |
+| `/torznab/api?t=search...` | API key | Search results |
+| `/download/{id}` | API key | Magnet or generated torrent |
+| `/file/{apikey}/{id}/{name}` | API key in path or header | Proxy webseed stream; supports one byte range |
+| `/health` | none | Liveness probe |
+| `/ready` | none | Configuration readiness probe |
+| `/metrics` | network protection recommended | Prometheus metrics |
 
-## Notes
+## Development
 
-- Usenet/Newznab is not supported; keep your existing Usenet indexers separate.
-- Mirror URLs change frequently — update env vars when searches fail.
-- Download IDs expire after `DOWNLOAD_TTL` (default 1h).
+```bash
+gofmt -w $(rg --files -g '*.go')
+go vet ./...
+go test ./...
+go test -race ./...
+```
+
+Source adapters should tolerate failed mirrors and reject HTML/ad-interstitial responses. Tests use checked-in fixtures and do not require live upstream access. See [`docs/superpowers/specs/2026-07-11-shelfbridge-design.md`](docs/superpowers/specs/2026-07-11-shelfbridge-design.md) for the original design notes.
+
+## Releases
+
+Tagged releases are built by GitHub Actions with GoReleaser. To install a released command-line binary with Go:
+
+```bash
+go install github.com/selmant/shelfbridge/cmd/shelfbridge@v0.1.0
+```
+
+Release archives and SHA-256 checksums are published on the [GitHub Releases page](https://github.com/selmant/shelfbridge/releases).
+
+## License
+
+ShelfBridge is licensed under the [MIT License](LICENSE). See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) for project guidance.

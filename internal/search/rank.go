@@ -4,7 +4,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 var ebookFormatOrder = map[string]int{

@@ -9,16 +9,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/download"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/search"
-	"github.com/selmant/annaindexer/internal/server"
-	"github.com/selmant/annaindexer/internal/sources"
-	"github.com/selmant/annaindexer/internal/sources/annas"
-	"github.com/selmant/annaindexer/internal/sources/libgen"
-	"github.com/selmant/annaindexer/internal/sources/stub"
-	"github.com/selmant/annaindexer/internal/sources/zlib"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/download"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/search"
+	"github.com/selmant/shelfbridge/internal/server"
+	"github.com/selmant/shelfbridge/internal/sources"
+	"github.com/selmant/shelfbridge/internal/sources/annas"
+	"github.com/selmant/shelfbridge/internal/sources/libgen"
+	"github.com/selmant/shelfbridge/internal/sources/stub"
+	"github.com/selmant/shelfbridge/internal/sources/zlib"
 )
 
 func main() {
@@ -41,6 +41,8 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

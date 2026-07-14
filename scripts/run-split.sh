@@ -19,7 +19,7 @@ start() {
     source "$envfile"
     set +a
     echo "starting $label ($INDEXER_NAME) on $LISTEN_ADDR"
-    exec go run ./cmd/annaindexer
+    exec go run ./cmd/shelfbridge
   )
 }
 

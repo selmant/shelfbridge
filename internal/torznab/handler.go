@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/metrics"
-	"github.com/selmant/annaindexer/internal/search"
-	"github.com/selmant/annaindexer/internal/sources"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/metrics"
+	"github.com/selmant/shelfbridge/internal/search"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 // emptySearchFallback is used when Prowlarr/*arr test indexers with a blank query.
@@ -56,7 +56,7 @@ func (h *Handler) serveSearch(w http.ResponseWriter, r *http.Request) {
 	metrics.SearchRequests.WithLabelValues(searchType).Inc()
 
 	q := sources.Query{
-		Text:     sources.BuildQueryText(sources.Query{
+		Text: sources.BuildQueryText(sources.Query{
 			Text:   strings.TrimSpace(r.URL.Query().Get("q")),
 			Title:  strings.TrimSpace(r.URL.Query().Get("title")),
 			Author: strings.TrimSpace(r.URL.Query().Get("author")),

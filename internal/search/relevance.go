@@ -4,7 +4,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/selmant/annaindexer/internal/model"
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 var stopWords = map[string]bool{

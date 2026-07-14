@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
+	"github.com/selmant/shelfbridge/internal/config"
 )
 
 type HTTPClient struct {

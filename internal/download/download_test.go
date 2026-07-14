@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/sources"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 func TestStorePutGet(t *testing.T) {
@@ -135,14 +135,14 @@ func TestBuildTorrentProxyModeHashesFile(t *testing.T) {
 		APIKey:          "test-key",
 	}, store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/download/"+id+"?apikey=test-key", nil)
-	req.Host = "annaindexer.test"
+	req.Host = "shelfbridge.test"
 	rec := httptest.NewRecorder()
 	h.ServeDownload(rec, req, id)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	want, err := BuildWebseedTorrent("book.epub", "http://annaindexer.test/file/test-key/"+id+"/book.epub", int64(len(payload)), payload)
+	want, err := BuildWebseedTorrent("book.epub", "http://shelfbridge.test/file/test-key/"+id+"/book.epub", int64(len(payload)), payload)
 	if err != nil {
 		t.Fatal(err)
 	}

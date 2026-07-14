@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/config"
-	"github.com/selmant/annaindexer/internal/metrics"
-	"github.com/selmant/annaindexer/internal/sources"
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/metrics"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 type Handler struct {
@@ -87,6 +87,14 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	ct := resp.Header.Get("Content-Type")
 	if resp.StatusCode == http.StatusPartialContent {
+		if err := RejectHTMLResponse(ct, nil); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if max := h.cfg.MaxWebseedBytes; max > 0 && resp.ContentLength > max {
+			http.Error(w, "file exceeds max size", http.StatusBadGateway)
+			return
+		}
 		if ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
@@ -206,5 +214,11 @@ func (h *Handler) webseedURL(r *http.Request, id, filename string) string {
 }
 
 func sanitize(name string) string {
-	return strings.NewReplacer(`"`, "").Replace(name)
+	name = strings.NewReplacer("/", "-", "\\", "-", `"`, "", "\r", "", "\n", "").Replace(name)
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
 }

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/selmant/annaindexer/internal/model"
-	"github.com/selmant/annaindexer/internal/search"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/search"
 )
 
 type RSS struct {
@@ -61,11 +61,11 @@ type Enclosure struct {
 
 func FeedXML(baseURL, apiKey, indexerName string, items []search.IndexedRelease) ([]byte, error) {
 	if indexerName == "" {
-		indexerName = "annaindexer"
+		indexerName = "shelfbridge"
 	}
 	channel := Channel{
 		Title:       indexerName,
-		Description: "AnnaIndexer Torznab feed",
+		Description: "ShelfBridge Torznab feed",
 		Link:        baseURL,
 		Response:    Response{Offset: 0, Total: len(items)},
 	}
@@ -114,12 +114,12 @@ func buildItem(baseURL, apiKey string, item search.IndexedRelease) Item {
 	}
 
 	return Item{
-		Title:    rel.DisplayName(),
-		GUID:     GUID{Value: item.DownloadID, IsPermaLink: "false"},
-		Link:     infoURL,
-		PubDate:  time.Now().UTC().Format(time.RFC1123Z),
-		Category: strconv.Itoa(int(rel.Category)),
-		Attrs:    attrs,
+		Title:       rel.DisplayName(),
+		GUID:        GUID{Value: item.DownloadID, IsPermaLink: "false"},
+		Link:        infoURL,
+		PubDate:     time.Now().UTC().Format(time.RFC1123Z),
+		Category:    strconv.Itoa(int(rel.Category)),
+		Attrs:       attrs,
 		Description: desc,
 		Enclosure: Enclosure{
 			URL:    downloadURL,
