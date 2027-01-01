@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strconv"
@@ -34,6 +35,9 @@ type Config struct {
 	ZLibPassword     string
 	ZLibCookie       string
 	AnnasDomain      string
+	LogLevel         slog.Level
+	LogFile          string
+	LogFileMaxBytes  int64
 }
 
 func Load() (Config, error) {
@@ -62,6 +66,15 @@ func Load() (Config, error) {
 		ZLibEmail:        strings.TrimSpace(os.Getenv("ZLIB_EMAIL")),
 		ZLibPassword:     strings.TrimSpace(os.Getenv("ZLIB_PASSWORD")),
 		ZLibCookie:       strings.TrimSpace(os.Getenv("ZLIB_COOKIE")),
+		LogFile:          strings.TrimSpace(os.Getenv("LOG_FILE")),
+		LogFileMaxBytes:  int64(envInt("LOG_FILE_MAX_BYTES", 10485760)),
+	}
+
+	if err := cfg.LogLevel.UnmarshalText([]byte(envOr("LOG_LEVEL", "info"))); err != nil {
+		return Config{}, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error")
+	}
+	if cfg.LogFileMaxBytes < 0 {
+		return Config{}, fmt.Errorf("LOG_FILE_MAX_BYTES must not be negative")
 	}
 
 	if cfg.APIKey == "" {

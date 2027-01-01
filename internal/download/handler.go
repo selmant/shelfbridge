@@ -30,12 +30,14 @@ func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id strin
 	grab, err := h.store.Get(id)
 	if err != nil {
 		metrics.DownloadRequests.WithLabelValues("not_found").Inc()
+		slog.Warn("download id unknown or expired", "id", id)
 		http.NotFound(w, r)
 		return
 	}
 
 	if grab.Magnet != "" {
 		metrics.DownloadRequests.WithLabelValues("magnet").Inc()
+		slog.Info("download served", "kind", "magnet", "id", id, "source", grab.Source, "title", grab.Title)
 		w.Header().Set("Content-Type", "application/x-bittorrent;x-scheme-handler/magnet")
 		_, _ = io.WriteString(w, grab.Magnet)
 		return
@@ -46,11 +48,19 @@ func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id strin
 	metrics.DownloadBuildDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		metrics.DownloadRequests.WithLabelValues("error").Inc()
-		slog.Error("torrent build failed", "id", id, "err", err)
+		slog.Error("torrent build failed", "id", id, "source", grab.Source, "title", grab.Title, "duration", time.Since(start).Round(time.Millisecond), "err", err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	metrics.DownloadRequests.WithLabelValues("torrent").Inc()
+	slog.Info("download served",
+		"kind", "torrent",
+		"id", id,
+		"source", grab.Source,
+		"title", grab.Title,
+		"bytes", len(torrent),
+		"duration", time.Since(start).Round(time.Millisecond),
+	)
 	w.Header().Set("Content-Type", "application/x-bittorrent")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, sanitize(grab.Filename)))
 	_, _ = w.Write(torrent)
@@ -59,17 +69,22 @@ func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id strin
 func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	grab, err := h.store.Get(id)
 	if err != nil {
+		slog.Warn("webseed id unknown or expired", "id", id)
 		http.NotFound(w, r)
 		return
 	}
+	fail := func(msg string, status int) {
+		slog.Warn("webseed file failed", "id", id, "source", grab.Source, "title", grab.Title, "status", status, "err", msg)
+		http.Error(w, msg, status)
+	}
 	url, err := h.resolveDirectURL(r, grab)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(err.Error(), http.StatusBadGateway)
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		fail(err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
@@ -77,22 +92,22 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	resp, err := h.client.Do(req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		http.Error(w, fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
+		fail(fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
 	ct := resp.Header.Get("Content-Type")
 	if resp.StatusCode == http.StatusPartialContent {
 		if err := RejectHTMLResponse(ct, nil); err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			fail(err.Error(), http.StatusBadGateway)
 			return
 		}
 		if max := h.cfg.MaxWebseedBytes; max > 0 && resp.ContentLength > max {
-			http.Error(w, "file exceeds max size", http.StatusBadGateway)
+			fail("file exceeds max size", http.StatusBadGateway)
 			return
 		}
 		if ct != "" {
@@ -111,7 +126,7 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if err := RejectHTMLResponse(ct, nil); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(err.Error(), http.StatusBadGateway)
 		return
 	}
 	prefix := make([]byte, 512)
@@ -122,11 +137,11 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		prefix = nil
 	}
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(err.Error(), http.StatusBadGateway)
 		return
 	}
 	if err := RejectHTMLResponse(ct, prefix); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(err.Error(), http.StatusBadGateway)
 		return
 	}
 	var body io.Reader = resp.Body
@@ -140,11 +155,11 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && totalSize > 0 {
 		ranges, err := parseByteRange(rangeHeader, totalSize)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+			fail(err.Error(), http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
 		if err := writeByteRange(w, ranges, totalSize, ct, grab.Filename, body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			fail(err.Error(), http.StatusBadGateway)
 		}
 		return
 	}

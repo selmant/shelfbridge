@@ -11,6 +11,7 @@ import (
 
 	"github.com/selmant/shelfbridge/internal/config"
 	"github.com/selmant/shelfbridge/internal/download"
+	"github.com/selmant/shelfbridge/internal/logging"
 	"github.com/selmant/shelfbridge/internal/model"
 	"github.com/selmant/shelfbridge/internal/search"
 	"github.com/selmant/shelfbridge/internal/server"
@@ -29,6 +30,12 @@ func main() {
 		slog.Error("config load failed", "err", err)
 		os.Exit(1)
 	}
+	closeLog, err := logging.Setup(cfg)
+	if err != nil {
+		slog.Error("logging setup failed", "err", err)
+		os.Exit(1)
+	}
+	defer closeLog()
 
 	httpClient := sources.NewHTTPClient(cfg)
 	registry := buildRegistry(cfg, httpClient)
@@ -46,7 +53,14 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("listening", "addr", cfg.ListenAddr, "indexer", cfg.IndexerName)
+		slog.Info("listening",
+			"addr", cfg.ListenAddr,
+			"indexer", cfg.IndexerName,
+			"sources", sourceNames(registry),
+			"webseed_mode", cfg.WebseedMode,
+			"log_level", cfg.LogLevel.String(),
+			"log_file", cfg.LogFile,
+		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("server failed", "err", err)
 			os.Exit(1)
@@ -55,11 +69,22 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	sig := <-stop
+	slog.Info("shutting down", "signal", sig.String())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(ctx)
+	if err := httpServer.Shutdown(ctx); err != nil {
+		slog.Warn("shutdown incomplete", "err", err)
+	}
+}
+
+func sourceNames(registry sources.Registry) []string {
+	names := make([]string, 0, len(registry.Searchers))
+	for _, src := range registry.Searchers {
+		names = append(names, string(src.Name()))
+	}
+	return names
 }
 
 func buildRegistry(cfg config.Config, client *sources.HTTPClient) sources.Registry {
@@ -83,6 +108,7 @@ func buildRegistry(cfg config.Config, client *sources.HTTPClient) sources.Regist
 	}
 
 	if len(searchers) == 0 {
+		slog.Warn("no source enabled, serving stub results")
 		st := stub.New()
 		searchers = append(searchers, st)
 		resolvers[st.Name()] = st

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"log/slog"
+	"testing"
+)
 
 func TestLoadRequiresAPIKey(t *testing.T) {
 	t.Setenv("API_KEY", "")
@@ -52,5 +55,33 @@ func TestReady(t *testing.T) {
 	cfg.SourceLibgen = false
 	if cfg.Ready() {
 		t.Fatal("expected not ready without sources")
+	}
+}
+
+func TestLoadLogSettings(t *testing.T) {
+	t.Setenv("API_KEY", "test-key")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogLevel != slog.LevelInfo || cfg.LogFile != "" || cfg.LogFileMaxBytes != 10485760 {
+		t.Fatalf("defaults = %v %q %d", cfg.LogLevel, cfg.LogFile, cfg.LogFileMaxBytes)
+	}
+
+	t.Setenv("LOG_LEVEL", "DEBUG")
+	t.Setenv("LOG_FILE", " /var/log/shelfbridge.log ")
+	t.Setenv("LOG_FILE_MAX_BYTES", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogLevel != slog.LevelDebug || cfg.LogFile != "/var/log/shelfbridge.log" || cfg.LogFileMaxBytes != 0 {
+		t.Fatalf("got %v %q %d", cfg.LogLevel, cfg.LogFile, cfg.LogFileMaxBytes)
+	}
+
+	t.Setenv("LOG_LEVEL", "chatty")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for an unknown LOG_LEVEL")
 	}
 }
