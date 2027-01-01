@@ -19,6 +19,9 @@ type Config struct {
 	PublicBaseURL    string
 	SearchTimeout    time.Duration
 	DownloadTTL      time.Duration
+	DownloadTimeout  time.Duration
+	DownloadWait     time.Duration
+	DataDir          string
 	HTTPUserAgent    string
 	HTTPProxy        string
 	MaxResults       int
@@ -55,6 +58,9 @@ func Load() (Config, error) {
 		PublicBaseURL:    strings.TrimRight(envOr("PUBLIC_BASE_URL", "http://127.0.0.1:8787"), "/"),
 		SearchTimeout:    envDuration("SEARCH_TIMEOUT", 15*time.Second),
 		DownloadTTL:      envDuration("DOWNLOAD_TTL", time.Hour),
+		DownloadTimeout:  envDuration("DOWNLOAD_TIMEOUT", 30*time.Minute),
+		DownloadWait:     envDuration("DOWNLOAD_WAIT", 45*time.Second),
+		DataDir:          strings.TrimSpace(os.Getenv("DATA_DIR")),
 		HTTPUserAgent:    envOr("HTTP_USER_AGENT", "shelfbridge/0.1"),
 		HTTPProxy:        strings.TrimSpace(os.Getenv("HTTP_PROXY")),
 		MaxResults:       envInt("MAX_RESULTS", 100),
@@ -103,6 +109,12 @@ func Load() (Config, error) {
 	}
 	if cfg.DownloadTTL <= 0 {
 		return Config{}, fmt.Errorf("DOWNLOAD_TTL must be positive")
+	}
+	if cfg.DownloadTimeout <= 0 {
+		return Config{}, fmt.Errorf("DOWNLOAD_TIMEOUT must be positive")
+	}
+	if cfg.DownloadWait <= 0 {
+		return Config{}, fmt.Errorf("DOWNLOAD_WAIT must be positive")
 	}
 	if cfg.MaxResults <= 0 {
 		return Config{}, fmt.Errorf("MAX_RESULTS must be positive")

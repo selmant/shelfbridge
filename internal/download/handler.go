@@ -1,12 +1,15 @@
 package download
 
 import (
-	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,11 +22,26 @@ type Handler struct {
 	cfg      config.Config
 	store    *Store
 	registry sources.Registry
-	client   *http.Client
+	files    *fileCache
 }
 
 func NewHandler(cfg config.Config, store *Store, registry sources.Registry, client *http.Client) *Handler {
-	return &Handler{cfg: cfg, store: store, registry: registry, client: client}
+	dir := cfg.DataDir
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "shelfbridge")
+	}
+	// Same transport and redirect rules, but without the overall timeout of
+	// the search client: the file cache has its own limits.
+	transfer := *client
+	transfer.Timeout = 0
+	return &Handler{cfg: cfg, store: store, registry: registry, files: &fileCache{
+		dir:       filepath.Join(dir, "files"),
+		client:    &transfer,
+		maxBytes:  cfg.MaxWebseedBytes,
+		timeout:   cfg.DownloadTimeout,
+		stall:     stallTimeout,
+		retention: max(fileRetention, cfg.DownloadTTL),
+	}}
 }
 
 func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id string) {
@@ -46,6 +64,12 @@ func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id strin
 	start := time.Now()
 	torrent, err := h.buildTorrent(r, grab, id)
 	metrics.DownloadBuildDuration.Observe(time.Since(start).Seconds())
+	if errors.Is(err, errStillFetching) {
+		metrics.DownloadRequests.WithLabelValues("pending").Inc()
+		slog.Info("download still being fetched", "id", id, "source", grab.Source, "title", grab.Title)
+		retryLater(w, err)
+		return
+	}
 	if err != nil {
 		metrics.DownloadRequests.WithLabelValues("error").Inc()
 		slog.Error("torrent build failed", "id", id, "source", grab.Source, "title", grab.Title, "duration", time.Since(start).Round(time.Millisecond), "err", err)
@@ -66,6 +90,8 @@ func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id strin
 	_, _ = w.Write(torrent)
 }
 
+// ServeFile serves the book to the torrent client from the copy on disk. If
+// that copy is gone it is fetched again.
 func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 	grab, err := h.store.Get(id)
 	if err != nil {
@@ -73,118 +99,38 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		http.NotFound(w, r)
 		return
 	}
-	fail := func(msg string, status int) {
-		slog.Warn("webseed file failed", "id", id, "source", grab.Source, "title", grab.Title, "status", status, "err", msg)
-		http.Error(w, msg, status)
+	path, err := h.fetch(r, grab)
+	if errors.Is(err, errStillFetching) {
+		retryLater(w, err)
+		return
 	}
-	url, err := h.resolveDirectURL(r, grab)
+	var f *os.File
+	if err == nil {
+		f, err = os.Open(path)
+	}
 	if err != nil {
-		fail(err.Error(), http.StatusBadGateway)
+		slog.Warn("webseed file failed", "id", id, "source", grab.Source, "title", grab.Title, "err", err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
-	if err != nil {
-		fail(err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
-		req.Header.Set("Range", rangeHeader)
-	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		fail(err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && req.Header.Get("Range") != "" {
-		// Some CDNs refuse ranges they could serve (seen: "bytes=0-1023" on a
-		// 600 kB file). Ask for the whole file and cut the range out here.
-		slog.Info("upstream refused the byte range, fetching the whole file", "id", id, "source", grab.Source, "range", req.Header.Get("Range"))
-		resp.Body.Close()
-		req.Header.Del("Range")
-		resp, err = h.client.Do(req)
-		if err != nil {
-			fail(err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		fail(fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
-		return
-	}
-	ct := resp.Header.Get("Content-Type")
-	if resp.StatusCode == http.StatusPartialContent {
-		if err := RejectHTMLResponse(ct, nil); err != nil {
-			fail(err.Error(), http.StatusBadGateway)
-			return
-		}
-		if max := h.cfg.MaxWebseedBytes; max > 0 && resp.ContentLength > max {
-			fail("file exceeds max size", http.StatusBadGateway)
-			return
-		}
-		if ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
-		if cr := resp.Header.Get("Content-Range"); cr != "" {
-			w.Header().Set("Content-Range", cr)
-		}
-		if cl := resp.Header.Get("Content-Length"); cl != "" {
-			w.Header().Set("Content-Length", cl)
-		}
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitize(grab.Filename)))
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, h.cfg.MaxWebseedBytes))
-		return
-	}
-	if err := RejectHTMLResponse(ct, nil); err != nil {
-		fail(err.Error(), http.StatusBadGateway)
-		return
-	}
-	prefix := make([]byte, 512)
-	n, err := io.ReadFull(resp.Body, prefix)
-	if n > 0 {
-		prefix = prefix[:n]
-	} else {
-		prefix = nil
-	}
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		fail(err.Error(), http.StatusBadGateway)
-		return
-	}
-	if err := RejectHTMLResponse(ct, prefix); err != nil {
-		fail(err.Error(), http.StatusBadGateway)
-		return
-	}
-	var body io.Reader = resp.Body
-	if len(prefix) > 0 {
-		body = io.MultiReader(bytes.NewReader(prefix), resp.Body)
-	}
-	totalSize := SizeFromHeader(resp.Header)
-	if totalSize <= 0 {
-		totalSize = grab.SizeBytes
-	}
-	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && totalSize > 0 {
-		ranges, err := parseByteRange(rangeHeader, totalSize)
-		if err != nil {
-			fail(err.Error(), http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		if err := writeByteRange(w, ranges, totalSize, ct, grab.Filename, body); err != nil {
-			fail(err.Error(), http.StatusBadGateway)
-		}
-		return
-	}
-	if ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		w.Header().Set("Content-Length", cl)
-	}
-	w.Header().Set("Accept-Ranges", "bytes")
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitize(grab.Filename)))
-	_, _ = io.Copy(w, io.LimitReader(body, h.cfg.MaxWebseedBytes))
+	http.ServeContent(w, r, "", time.Time{}, f)
+}
+
+func retryLater(w http.ResponseWriter, err error) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, err.Error(), http.StatusServiceUnavailable)
+}
+
+// fetch returns the path of the grab's file on disk. The key is the book, not
+// the download id: every search hands out new ids.
+func (h *Handler) fetch(r *http.Request, grab PendingGrab) (string, error) {
+	key := strings.Join([]string{string(grab.Source), grab.RemoteKey, grab.DirectURL}, "\n")
+	return h.files.get(r.Context(), key, h.cfg.DownloadWait, func(ctx context.Context) (string, error) {
+		return h.resolveDirectURL(ctx, grab)
+	})
 }
 
 func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]byte, error) {
@@ -193,21 +139,23 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 		name = grab.RemoteKey + ".bin"
 	}
 	webseed := h.webseedURL(r, id, name)
-	direct, err := h.resolveDirectURL(r, grab)
+	path, err := h.fetch(r, grab)
 	if err != nil {
 		return nil, err
 	}
-	data, size, err := FetchFileData(h.client, direct, h.cfg.MaxWebseedBytes)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	if h.cfg.WebseedMode == "origin" {
-		webseed = direct
+		if webseed, err = h.resolveDirectURL(r.Context(), grab); err != nil {
+			return nil, err
+		}
 	}
-	return BuildWebseedTorrent(name, webseed, size, data)
+	return BuildWebseedTorrent(name, webseed, int64(len(data)), data)
 }
 
-func (h *Handler) resolveDirectURL(r *http.Request, grab PendingGrab) (string, error) {
+func (h *Handler) resolveDirectURL(ctx context.Context, grab PendingGrab) (string, error) {
 	if grab.DirectURL != "" {
 		return grab.DirectURL, nil
 	}
@@ -215,7 +163,7 @@ func (h *Handler) resolveDirectURL(r *http.Request, grab PendingGrab) (string, e
 	if !ok {
 		return "", fmt.Errorf("no resolver for source %s", grab.Source)
 	}
-	url, _, err := res.Resolve(r.Context(), grab.RemoteKey)
+	url, _, err := res.Resolve(ctx, grab.RemoteKey)
 	return url, err
 }
 

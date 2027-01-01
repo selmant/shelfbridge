@@ -66,19 +66,6 @@ func TestRejectHTMLResponse(t *testing.T) {
 	}
 }
 
-func TestFetchFileDataRejectsHTML(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, "<html><body>ads</body></html>")
-	}))
-	defer srv.Close()
-
-	_, _, err := FetchFileData(srv.Client(), srv.URL, 1<<20)
-	if err == nil || !strings.Contains(err.Error(), "HTML") {
-		t.Fatalf("expected HTML error, got %v", err)
-	}
-}
-
 func TestServeFileRejectsHTML(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -97,7 +84,7 @@ func TestServeFileRejectsHTML(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	h := NewHandler(testConfig(t), store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
 	rec := httptest.NewRecorder()
 	h.ServeFile(rec, req, id)
@@ -129,11 +116,10 @@ func TestBuildTorrentProxyModeHashesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(config.Config{
-		MaxWebseedBytes: 1 << 20,
-		WebseedMode:     "proxy",
-		APIKey:          "test-key",
-	}, store, sources.Registry{}, srv.Client())
+	cfg := testConfig(t)
+	cfg.WebseedMode = "proxy"
+	cfg.APIKey = "test-key"
+	h := NewHandler(cfg, store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/download/"+id+"?apikey=test-key", nil)
 	req.Host = "shelfbridge.test"
 	rec := httptest.NewRecorder()
@@ -179,7 +165,7 @@ func TestServeFileSupportsRange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	h := NewHandler(testConfig(t), store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
 	req.Header.Set("Range", "bytes=0-1023")
 	rec := httptest.NewRecorder()
@@ -216,7 +202,7 @@ func TestServeFileSlicesRangeWhenUpstreamReturnsFullFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	h := NewHandler(testConfig(t), store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
 	req.Header.Set("Range", "bytes=1000-1999")
 	rec := httptest.NewRecorder()
@@ -248,7 +234,7 @@ func TestServeFilePassesBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	h := NewHandler(testConfig(t), store, sources.Registry{}, srv.Client())
 	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
 	rec := httptest.NewRecorder()
 	h.ServeFile(rec, req, id)
@@ -260,36 +246,12 @@ func TestServeFilePassesBinary(t *testing.T) {
 	}
 }
 
-func TestServeFileRetriesWithoutRangeOn416(t *testing.T) {
-	content := []byte("PK0123456789abcdefghij")
-	var ranged, whole int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Range") != "" {
-			ranged++
-			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		whole++
-		w.Header().Set("Content-Type", "application/epub+zip")
-		_, _ = w.Write(content)
-	}))
-	defer srv.Close()
-
-	store := NewStore(time.Hour)
-	id, err := store.Put(PendingGrab{DirectURL: srv.URL, Filename: "book.epub", SizeBytes: int64(len(content))})
-	if err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
-	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
-	req.Header.Set("Range", "bytes=2-5")
-	rec := httptest.NewRecorder()
-	h.ServeFile(rec, req, id)
-
-	if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123" {
-		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
-	}
-	if ranged != 1 || whole != 1 {
-		t.Fatalf("upstream asked %d times with a range and %d without", ranged, whole)
+func testConfig(t *testing.T) config.Config {
+	t.Helper()
+	return config.Config{
+		MaxWebseedBytes: 1 << 20,
+		DownloadTimeout: 10 * time.Second,
+		DownloadWait:    5 * time.Second,
+		DataDir:         t.TempDir(),
 	}
 }

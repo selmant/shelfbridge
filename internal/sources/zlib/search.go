@@ -3,6 +3,7 @@ package zlib
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,7 +30,6 @@ type Source struct {
 	limit     *sources.RateLimiter
 	mu        sync.Mutex
 	loggedIn  bool
-	sessionTS time.Time
 	links     map[string]cachedLink
 	health    *sources.Health
 }
@@ -44,13 +44,15 @@ func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) 
 	if rt := client.Client().Transport; rt != nil {
 		apiClient.Transport = rt
 	}
-	return &Source{
+	s := &Source{
 		cfg:       cfg,
 		client:    client,
 		apiClient: apiClient,
 		health:    health,
 		limit:     sources.NewRateLimiter(500 * time.Millisecond),
 	}
+	s.restoreSession()
+	return s
 }
 
 func (s *Source) Name() model.SourceName { return model.SourceZLib }
@@ -77,6 +79,15 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 }
 
 func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, error) {
+	items, err := s.searchAPIOnce(ctx, query)
+	if errors.Is(err, errSessionRefused) {
+		s.dropSession()
+		items, err = s.searchAPIOnce(ctx, query)
+	}
+	return items, err
+}
+
+func (s *Source) searchAPIOnce(ctx context.Context, query string) ([]model.Release, error) {
 	if err := s.login(ctx); err != nil {
 		return nil, err
 	}
@@ -103,14 +114,8 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		s.mu.Lock()
-		s.loggedIn = false
-		s.mu.Unlock()
-		if err := s.login(ctx); err != nil {
-			return nil, err
-		}
-		return s.searchAPI(ctx, query)
+	if sessionRefused(resp.StatusCode) {
+		return nil, fmt.Errorf("zlib search HTTP %d: %w", resp.StatusCode, errSessionRefused)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("zlib search HTTP %d", resp.StatusCode)
@@ -293,6 +298,10 @@ var IsChallengePage = sources.IsChallengePage
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
 		url, name, err := s.resolveAPI(ctx, remoteKey)
+		if errors.Is(err, errSessionRefused) {
+			s.dropSession()
+			url, name, err = s.resolveAPI(ctx, remoteKey)
+		}
 		if err == nil {
 			return url, name, nil
 		}
@@ -330,6 +339,9 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", "", err
+	}
+	if sessionRefused(resp.StatusCode) {
+		return "", "", fmt.Errorf("zlib file info HTTP %d: %w", resp.StatusCode, errSessionRefused)
 	}
 	var payload struct {
 		Success flexString `json:"success"`
@@ -472,7 +484,7 @@ type loginResponse struct {
 func (s *Source) login(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loggedIn && time.Since(s.sessionTS) < 55*time.Minute {
+	if s.loggedIn {
 		return nil
 	}
 
@@ -496,9 +508,13 @@ func (s *Source) login(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	var lr loginResponse
-	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
 		return err
+	}
+	var lr loginResponse
+	if err := json.Unmarshal(body, &lr); err != nil {
+		return fmt.Errorf("zlib login did not answer in JSON (HTTP %d, browser check?): %w", resp.StatusCode, err)
 	}
 	if len(lr.Errors) > 0 {
 		return fmt.Errorf("zlib login: %s", strings.Join(lr.Errors, "; "))
@@ -507,8 +523,7 @@ func (s *Source) login(ctx context.Context) error {
 		return fmt.Errorf("zlib login failed")
 	}
 	s.loggedIn = true
-	s.sessionTS = time.Now()
-
+	s.saveSession(base)
 	return nil
 }
 

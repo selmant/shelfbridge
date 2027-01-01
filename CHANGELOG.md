@@ -4,6 +4,9 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+- File transfers have their own limit (`DOWNLOAD_TIMEOUT`) instead of `SEARCH_TIMEOUT`, run in the background and are kept on disk (`DATA_DIR`), so a slow grab can be repeated and the webseed no longer fetches the book a second time.
+- Z-Library: the session is saved in `DATA_DIR` and reused until the API refuses it, instead of logging in every 55 minutes and at every start.
+
 - Z-Library API: search results parse again (the API now sends numbers for `id` and `year`), carry MD5, language and year, and downloads use the `/eapi/book/{id}/{hash}/file` link, cached until it expires because each new link counts against the account's daily limit.
 - Webseed proxy: when the upstream answers 416 to a byte range, the whole file is fetched and the range is cut out locally.
 

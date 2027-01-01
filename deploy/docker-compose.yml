@@ -16,6 +16,7 @@ services:
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
     read_only: true
+    tmpfs: [/tmp]
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -43,6 +44,7 @@ services:
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
     read_only: true
+    tmpfs: [/tmp]
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
