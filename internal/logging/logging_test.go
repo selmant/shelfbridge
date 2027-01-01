@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -125,5 +126,25 @@ func TestRotatingFileNoLimit(t *testing.T) {
 	}
 	if info, _ := os.Stat(path); info.Size() != 33 {
 		t.Fatalf("size = %d", info.Size())
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("stdout is gone") }
+
+func TestFileStillWrittenWhenStdoutFails(t *testing.T) {
+	restoreDefault(t)
+	path := filepath.Join(t.TempDir(), "shelfbridge.log")
+	closeFn, err := setup(config.Config{LogFile: path}, brokenWriter{})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	slog.Info("still here")
+	closeFn()
+
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "still here") {
+		t.Fatalf("record lost when stdout failed: %q", data)
 	}
 }

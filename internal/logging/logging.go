@@ -27,11 +27,34 @@ func setup(cfg config.Config, stdout io.Writer) (func(), error) {
 		if err != nil {
 			return nil, fmt.Errorf("open LOG_FILE: %w", err)
 		}
-		out = io.MultiWriter(stdout, f)
+		out = fanout{stdout, f}
 		closeFn = func() { _ = f.Close() }
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: cfg.LogLevel})))
 	return closeFn, nil
+}
+
+// fanout writes each record to every destination and fails only when all of
+// them fail. io.MultiWriter stops at the first error, so a closed stdout (a
+// detached process whose console or pipe is gone) would also silence the file.
+type fanout []io.Writer
+
+func (f fanout) Write(p []byte) (int, error) {
+	var firstErr error
+	delivered := false
+	for _, w := range f {
+		if _, err := w.Write(p); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		delivered = true
+	}
+	if delivered {
+		return len(p), nil
+	}
+	return 0, firstErr
 }
 
 // rotatingFile appends to a file and, once it would grow past max bytes,
