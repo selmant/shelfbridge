@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -55,13 +56,22 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 			}
 			body, err := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			page := strings.SplitN(pathFmt, "?", 2)[0]
 			if err != nil || resp.StatusCode >= 400 {
+				slog.Warn("libgen mirror skipped", "mirror", mirror, "page", page, "status", resp.StatusCode, "err", err)
 				continue
 			}
 			items := ParseSearchHTML(string(body), mirror)
 			if len(items) > 0 {
 				return items, nil
 			}
+			slog.Info("libgen page had no result rows",
+				"mirror", mirror,
+				"page", page,
+				"status", resp.StatusCode,
+				"bytes", len(body),
+				"page_title", sources.PageTitle(body),
+			)
 		}
 	}
 	return nil, nil
@@ -94,6 +104,13 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		}
 		keyed, err := ExtractKeyedGetURL(string(body), adsURL)
 		if err != nil {
+			slog.Warn("libgen ads page had no download link",
+				"mirror", mirror,
+				"md5", md5,
+				"bytes", len(body),
+				"page_title", sources.PageTitle(body),
+				"err", err,
+			)
 			lastErr = err
 			continue
 		}

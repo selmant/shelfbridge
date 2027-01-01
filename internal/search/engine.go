@@ -111,7 +111,7 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 		}
 		out = append(out, IndexedRelease{Release: rel, DownloadID: id})
 	}
-	slog.Debug("search pipeline",
+	slog.Info("search pipeline",
 		"found", found,
 		"relevant", relevant,
 		"deduped", deduped,

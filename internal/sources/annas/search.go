@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -51,6 +52,7 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 	for _, ext := range searches {
 		items, err := s.doSearch(ctx, text, ext, seen)
 		if err != nil {
+			slog.Warn("annas search failed", "domain", s.cfg.AnnasDomain, "ext", ext, "err", err)
 			continue
 		}
 		out = append(out, items...)
@@ -83,7 +85,16 @@ func (s *Source) doSearch(ctx context.Context, query, ext string, seen map[strin
 	if err != nil {
 		return nil, err
 	}
-	return ParseSearchHTML(string(body), s.cfg.AnnasDomain, seen), nil
+	items := ParseSearchHTML(string(body), s.cfg.AnnasDomain, seen)
+	if len(items) == 0 {
+		slog.Info("annas page had no new result rows",
+			"domain", s.cfg.AnnasDomain,
+			"ext", ext,
+			"bytes", len(body),
+			"page_title", sources.PageTitle(body),
+		)
+	}
+	return items, nil
 }
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
@@ -116,6 +127,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		seenAds[adsURL] = true
 		keyed, err := s.resolveLibgenAds(ctx, adsURL)
 		if err != nil {
+			slog.Warn("annas: libgen mirror did not resolve the download", "md5", md5, "err", err)
 			continue
 		}
 		return keyed, md5 + ".epub", nil

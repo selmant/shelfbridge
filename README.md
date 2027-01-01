@@ -80,7 +80,7 @@ The service fails fast for missing or invalid required values. Do not commit `.e
 
 ShelfBridge logs to stdout in `key=value` text. Set `LOG_FILE` to keep a copy on disk as well, for example when it runs as a background process without a log collector. One previous file is kept (`<name>.1`).
 
-At `info` each request, search (query, per-source result counts and timings) and download is one line, and failures say which source or download id was involved. `debug` adds health/metrics probes and the result counts after each filtering step. The API key is never written: the query string is not logged and the key in `/file/{apikey}/...` paths is replaced with `[redacted]`. Search terms and book titles are logged, so treat the file as private.
+At `info` each request, search (query, per-source result counts and timings, and how many results survived relevance filtering and dedupe) and download is one line, and failures say which source or download id was involved. Every request to a mirror is logged with its URL, HTTP status, content type, bytes read and duration, and a mirror that is skipped or returns a page without results says why, with the page title (a challenge or block page shows up there). `debug` adds the health/metrics probes. The API key is never written: the query string is not logged and the key in `/file/{apikey}/...` paths is replaced with `[redacted]`, and secret-looking query values in mirror URLs are redacted too. Search terms and book titles are logged, so treat the file as private.
 
 ## Endpoints
 
