@@ -41,6 +41,12 @@ type Category struct {
 }
 
 func CapsXML(indexerName string) ([]byte, error) {
+	return CapsXMLFor(indexerName, true)
+}
+
+// CapsXMLFor builds the capabilities document; audiobooks says whether the
+// audiobook category is offered.
+func CapsXMLFor(indexerName string, audiobooks bool) ([]byte, error) {
 	if indexerName == "" {
 		indexerName = "shelfbridge"
 	}
@@ -54,9 +60,11 @@ func CapsXML(indexerName string) ([]byte, error) {
 		Categories: Categories{
 			Category: []Category{
 				{ID: 7020, Name: "Books/EBook", Description: "Ebooks"},
-				{ID: 3030, Name: "Audio/Audiobook", Description: "Audiobooks"},
 			},
 		},
+	}
+	if audiobooks {
+		caps.Categories.Category = append(caps.Categories.Category, Category{ID: 3030, Name: "Audio/Audiobook", Description: "Audiobooks"})
 	}
 	out, err := xml.MarshalIndent(caps, "", "  ")
 	if err != nil {

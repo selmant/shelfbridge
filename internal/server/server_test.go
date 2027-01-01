@@ -7,6 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/model"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 func TestRedactPath(t *testing.T) {
@@ -78,5 +82,33 @@ func TestAccessLogProbesOnlyAtDebug(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/download/abc", nil))
 	if !strings.Contains(buf.String(), "path=/download/abc") || !strings.Contains(buf.String(), "status=200") {
 		t.Fatalf("request not logged: %s", buf.String())
+	}
+}
+
+func getReady(t *testing.T, health *sources.Health) (int, string) {
+	t.Helper()
+	captureLogs(t, slog.LevelError)
+	cfg := config.Config{APIKey: "k", SourceLibgen: true}
+	rec := httptest.NewRecorder()
+	New(cfg, nil, nil, health).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	return rec.Code, rec.Body.String()
+}
+
+func TestReadyShowsMirrorState(t *testing.T) {
+	if code, body := getReady(t, nil); code != http.StatusOK || body != "ready" {
+		t.Fatalf("without health: %d %q", code, body)
+	}
+
+	health := sources.NewHealth()
+	health.Report(model.SourceLibgen, "https://a", false, "HTTP 500")
+	code, body := getReady(t, health)
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, "libgen https://a down: HTTP 500") {
+		t.Fatalf("all down: %d %q", code, body)
+	}
+
+	health.Report(model.SourceLibgen, "https://b", true, "")
+	code, body = getReady(t, health)
+	if code != http.StatusOK || !strings.HasPrefix(body, "ready\n") || !strings.Contains(body, "libgen https://b up") {
+		t.Fatalf("one up: %d %q", code, body)
 	}
 }

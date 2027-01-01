@@ -31,3 +31,13 @@ func TestHandlerUnauthorized(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 }
+
+func TestCapsXMLWithoutAudiobooks(t *testing.T) {
+	out, err := CapsXMLFor("shelfbridge", false)
+	if err != nil {
+		t.Fatalf("CapsXMLFor: %v", err)
+	}
+	if strings.Contains(string(out), "3030") || !strings.Contains(string(out), "7020") {
+		t.Fatalf("unexpected categories: %s", out)
+	}
+}

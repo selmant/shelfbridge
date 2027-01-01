@@ -26,7 +26,7 @@ func TestParseSearchHTML(t *testing.T) {
 
 func newSource(mirror string) *Source {
 	cfg := config.Config{ZLibMirrors: []string{mirror}, SearchTimeout: 5 * time.Second, HTTPUserAgent: "test"}
-	return New(cfg, sources.NewHTTPClient(cfg))
+	return New(cfg, sources.NewHTTPClient(cfg), nil)
 }
 
 func TestSearchHTMLKeepsCookieAcrossSelfRedirect(t *testing.T) {
@@ -74,5 +74,39 @@ func TestIsChallengePage(t *testing.T) {
 	}
 	if IsChallengePage(503, []byte(`<title>Service Unavailable</title>`)) {
 		t.Error("a plain 503 must not count as a challenge")
+	}
+}
+
+func TestCheckMirrorsWithCredentialsProbesTheAPI(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/eapi/book/search" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<title>Checking your browser ...</title>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"success":0,"error":"Access denied"}`))
+	}))
+	defer api.Close()
+	walled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(513)
+		_, _ = w.Write([]byte(`<title>Verifying your browser</title>`))
+	}))
+	defer walled.Close()
+
+	cfg := config.Config{
+		ZLibMirrors: []string{walled.URL, api.URL}, SearchTimeout: 5 * time.Second,
+		ZLibEmail: "a@example.org", ZLibPassword: "x",
+	}
+	health := sources.NewHealth()
+	src := New(cfg, sources.NewHTTPClient(cfg), health)
+	src.CheckMirrors(context.Background())
+
+	if got := health.Usable(src.Name(), cfg.ZLibMirrors); len(got) != 1 || got[0] != api.URL {
+		t.Fatalf("usable = %v, want only the mirror whose API answers", got)
+	}
+	if src.apiBase() != api.URL {
+		t.Fatalf("apiBase = %q, want the healthy mirror", src.apiBase())
 	}
 }

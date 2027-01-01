@@ -45,7 +45,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveCaps(w http.ResponseWriter) {
-	out, err := CapsXML(h.cfg.IndexerName)
+	out, err := CapsXMLFor(h.cfg.IndexerName, !h.cfg.ExcludeAudiobooks)
 	if err != nil {
 		slog.Error("caps build failed", "err", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)

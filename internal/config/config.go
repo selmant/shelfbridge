@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 type Config struct {
@@ -38,6 +40,11 @@ type Config struct {
 	LogLevel         slog.Level
 	LogFile          string
 	LogFileMaxBytes  int64
+
+	MirrorCheckInterval  time.Duration
+	Languages            []string
+	LanguagesKeepUnknown bool
+	ExcludeAudiobooks    bool
 }
 
 func Load() (Config, error) {
@@ -68,10 +75,18 @@ func Load() (Config, error) {
 		ZLibCookie:       strings.TrimSpace(os.Getenv("ZLIB_COOKIE")),
 		LogFile:          strings.TrimSpace(os.Getenv("LOG_FILE")),
 		LogFileMaxBytes:  int64(envInt("LOG_FILE_MAX_BYTES", 10485760)),
+
+		MirrorCheckInterval:  envDuration("MIRROR_CHECK_INTERVAL", 15*time.Minute),
+		Languages:            model.LanguageCodes(os.Getenv("LANGUAGES")),
+		LanguagesKeepUnknown: envBool("LANGUAGES_KEEP_UNKNOWN", true),
+		ExcludeAudiobooks:    envBool("EXCLUDE_AUDIOBOOKS", false),
 	}
 
 	if err := cfg.LogLevel.UnmarshalText([]byte(envOr("LOG_LEVEL", "info"))); err != nil {
 		return Config{}, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error")
+	}
+	if cfg.MirrorCheckInterval < 0 {
+		return Config{}, fmt.Errorf("MIRROR_CHECK_INTERVAL must not be negative (0 disables the checks)")
 	}
 	if cfg.LogFileMaxBytes < 0 {
 		return Config{}, fmt.Errorf("LOG_FILE_MAX_BYTES must not be negative")

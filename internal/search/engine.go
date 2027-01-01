@@ -75,7 +75,12 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 	for i := range merged {
 		merged[i] = NormalizeReleaseCategory(merged[i])
 	}
+	if e.cfg.ExcludeAudiobooks {
+		merged = FilterOutAudiobooks(merged)
+	}
 	merged = FilterByMediaCategory(merged, q.Category)
+	merged = FilterByLanguage(merged, e.cfg.Languages, e.cfg.LanguagesKeepUnknown)
+	inLanguage := len(merged)
 	if q.Title != "" || q.Author != "" {
 		merged = FilterRelevant(merged, q.Title, q.Author)
 	} else if q.Text != "" {
@@ -113,6 +118,7 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 	}
 	slog.Info("search pipeline",
 		"found", found,
+		"language", inLanguage,
 		"relevant", relevant,
 		"deduped", deduped,
 		"auto_grab", q.AutoGrab,

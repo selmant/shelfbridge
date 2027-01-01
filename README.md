@@ -70,11 +70,21 @@ All settings are environment variables. `.env.example` contains a complete safe 
 | `DOWNLOAD_TTL` | `1h` | Lifetime of in-memory download IDs |
 | `MAX_RESULTS` | `100` | Maximum results returned per request |
 | `MAX_WEBSEED_BYTES` | `524288000` | Maximum upstream file size proxied or hashed |
+| `LANGUAGES` | empty | Comma-separated languages to keep, as codes or English names (`en,it,fr`); empty keeps all |
+| `LANGUAGES_KEEP_UNKNOWN` | `true` | Keep results whose source gives no language |
+| `EXCLUDE_AUDIOBOOKS` | `false` | Never return audiobooks (mp3, m4b, flac, aac, ogg) and leave category `3030` out of the capabilities |
+| `MIRROR_CHECK_INTERVAL` | `15m` | How often every mirror is probed; `0` disables the checks |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `LOG_FILE` | empty | Also append the log to this file (stdout is always used) |
 | `LOG_FILE_MAX_BYTES` | `10485760` | Size at which `LOG_FILE` is renamed to `<name>.1` and restarted; `0` never rotates |
 
 The service fails fast for missing or invalid required values. Do not commit `.env`, credentials, or cookies.
+
+## Mirror health
+
+Mirrors come and go. At startup and every `MIRROR_CHECK_INTERVAL` ShelfBridge probes each configured mirror with a small search (for Z-Library with credentials: the API endpoint) and remembers which ones answered usefully; real searches update the same state. Mirrors known to be down are skipped, unless all of a source's mirrors are down, in which case all are tried. A mirror that stops or starts working is logged once (`mirror down`, `mirror back up`).
+
+`/ready` lists every mirror with its state after the word `ready`, and answers `503` when no mirror of any source is usable. `shelfbridge_mirror_up{source,mirror}` carries the same state for Prometheus.
 
 ## Logging
 
@@ -91,7 +101,7 @@ At `info` each request, search (query, per-source result counts and timings, and
 | `/download/{id}` | API key | Magnet or generated torrent |
 | `/file/{apikey}/{id}/{name}` | API key in path or header | Proxy webseed stream; supports one byte range |
 | `/health` | none | Liveness probe |
-| `/ready` | none | Configuration readiness probe |
+| `/ready` | none | Readiness probe: configuration and mirror state |
 | `/metrics` | network protection recommended | Prometheus metrics |
 
 ## Development

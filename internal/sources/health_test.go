@@ -1,0 +1,94 @@
+package sources
+
+import (
+	"context"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/selmant/shelfbridge/internal/model"
+)
+
+func TestHealthUsableSkipsDownMirrors(t *testing.T) {
+	h := NewHealth()
+	mirrors := []string{"https://a", "https://b", "https://c"}
+
+	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("unknown mirrors must all be usable, got %v", got)
+	}
+	h.Report(model.SourceLibgen, "https://a", false, "HTTP 500")
+	h.Report(model.SourceLibgen, "https://b", true, "")
+	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, []string{"https://b", "https://c"}) {
+		t.Fatalf("got %v", got)
+	}
+	// The same mirror under another source is tracked separately.
+	if got := h.Usable(model.SourceZLib, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("got %v", got)
+	}
+	h.Report(model.SourceLibgen, "https://a", true, "")
+	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("recovered mirror not used again: %v", got)
+	}
+}
+
+func TestHealthAllDownFallsBackToAll(t *testing.T) {
+	h := NewHealth()
+	mirrors := []string{"https://a", "https://b"}
+	for _, m := range mirrors {
+		h.Report(model.SourceLibgen, m, false, "down")
+	}
+	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("got %v", got)
+	}
+	if h.AnyUsable() {
+		t.Fatal("AnyUsable must be false when every known mirror is down")
+	}
+}
+
+func TestNilHealthIsHarmless(t *testing.T) {
+	var h *Health
+	h.Report(model.SourceLibgen, "https://a", false, "x")
+	if got := h.Usable(model.SourceLibgen, []string{"https://a"}); len(got) != 1 {
+		t.Fatalf("got %v", got)
+	}
+	if !h.AnyUsable() || h.Snapshot() != nil {
+		t.Fatal("nil health must report nothing and stay usable")
+	}
+}
+
+type fakeChecker struct{ calls atomic.Int32 }
+
+func (f *fakeChecker) Name() model.SourceName { return model.SourceStub }
+func (f *fakeChecker) Search(context.Context, Query) ([]model.Release, error) {
+	return nil, nil
+}
+func (f *fakeChecker) CheckMirrors(context.Context) { f.calls.Add(1) }
+
+func TestRunHealthChecksRunsAtStartAndStops(t *testing.T) {
+	fc := &fakeChecker{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		RunHealthChecks(ctx, Registry{Searchers: []Searcher{fc}}, NewHealth(), time.Hour, time.Second)
+		close(done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for fc.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fc.calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1 at startup", fc.calls.Load())
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunHealthChecks did not stop")
+	}
+
+	RunHealthChecks(context.Background(), Registry{Searchers: []Searcher{fc}}, NewHealth(), 0, time.Second)
+	if fc.calls.Load() != 1 {
+		t.Fatal("interval 0 must disable the checks")
+	}
+}

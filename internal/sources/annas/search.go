@@ -23,12 +23,15 @@ type Source struct {
 	cfg    config.Config
 	client *sources.HTTPClient
 	limit  *sources.RateLimiter
+	health *sources.Health
 }
 
-func New(cfg config.Config, client *sources.HTTPClient) *Source {
+// New builds the adapter. health may be nil.
+func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
 	return &Source{
 		cfg:    cfg,
 		client: client,
+		health: health,
 		limit:  sources.NewRateLimiter(500 * time.Millisecond),
 	}
 }
@@ -58,6 +61,32 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 		out = append(out, items...)
 	}
 	return out, nil
+}
+
+// CheckMirrors records whether the configured domain serves its search page.
+func (s *Source) CheckMirrors(ctx context.Context) {
+	if s.cfg.AnnasDomain == "" {
+		return
+	}
+	s.limit.Wait()
+	mirror := "https://" + s.cfg.AnnasDomain
+	resp, err := s.client.Get(ctx, mirror+"/search?q=test")
+	if err != nil {
+		if ctx.Err() == nil {
+			s.health.Report(s.Name(), mirror, false, err.Error())
+		}
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	switch {
+	case sources.IsChallengePage(resp.StatusCode, body):
+		s.health.Report(s.Name(), mirror, false, fmt.Sprintf("answers with a browser check (HTTP %d)", resp.StatusCode))
+	case resp.StatusCode != http.StatusOK:
+		s.health.Report(s.Name(), mirror, false, fmt.Sprintf("HTTP %d", resp.StatusCode))
+	default:
+		s.health.Report(s.Name(), mirror, true, "")
+	}
 }
 
 func (s *Source) doSearch(ctx context.Context, query, ext string, seen map[string]bool) ([]model.Release, error) {

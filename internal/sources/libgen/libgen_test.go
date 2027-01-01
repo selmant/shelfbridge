@@ -80,7 +80,7 @@ func searchAgainst(t *testing.T, page string) ([]model.Release, error) {
 	}))
 	t.Cleanup(srv.Close)
 	cfg := config.Config{LibgenMirrors: []string{srv.URL}, SearchTimeout: 5 * time.Second}
-	return New(cfg, sources.NewHTTPClient(cfg)).Search(context.Background(), sources.Query{Text: "dune"})
+	return New(cfg, sources.NewHTTPClient(cfg), nil).Search(context.Background(), sources.Query{Text: "dune"})
 }
 
 func TestSearchReportsMirrorThatIsNotLibgen(t *testing.T) {
@@ -106,5 +106,34 @@ func TestIsSearchPageFixtures(t *testing.T) {
 		if !IsSearchPage(string(html)) {
 			t.Errorf("%s not recognised as a search page", name)
 		}
+	}
+}
+
+func TestSearchSkipsMirrorKnownDownAndCheckRevivesIt(t *testing.T) {
+	page := `<html><body><form><input name="req"></form></body></html>`
+	var hitsA, hitsB int
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hitsA++; _, _ = w.Write([]byte(page)) }))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hitsB++; _, _ = w.Write([]byte(page)) }))
+	defer b.Close()
+
+	cfg := config.Config{LibgenMirrors: []string{a.URL, b.URL}, SearchTimeout: 5 * time.Second}
+	health := sources.NewHealth()
+	src := New(cfg, sources.NewHTTPClient(cfg), health)
+
+	health.Report(model.SourceLibgen, a.URL, false, "was down")
+	if _, err := src.Search(context.Background(), sources.Query{Text: "dune"}); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if hitsA != 0 || hitsB == 0 {
+		t.Fatalf("down mirror asked %d times, healthy one %d", hitsA, hitsB)
+	}
+
+	src.CheckMirrors(context.Background())
+	if hitsA == 0 {
+		t.Fatal("the check must probe mirrors that are down")
+	}
+	if got := health.Usable(model.SourceLibgen, cfg.LibgenMirrors); len(got) != 2 {
+		t.Fatalf("mirror not revived by the check: %v", got)
 	}
 }

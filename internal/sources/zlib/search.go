@@ -30,9 +30,11 @@ type Source struct {
 	loggedIn    bool
 	sessionTS   time.Time
 	personalURL string
+	health      *sources.Health
 }
 
-func New(cfg config.Config, client *sources.HTTPClient) *Source {
+// New builds the adapter. health may be nil.
+func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
 	jar, _ := cookiejar.New(nil)
 	apiClient := &http.Client{
 		Timeout: cfg.SearchTimeout,
@@ -45,6 +47,7 @@ func New(cfg config.Config, client *sources.HTTPClient) *Source {
 		cfg:       cfg,
 		client:    client,
 		apiClient: apiClient,
+		health:    health,
 		limit:     sources.NewRateLimiter(500 * time.Millisecond),
 	}
 }
@@ -58,7 +61,7 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 	}
 	s.limit.Wait()
 
-	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
+	if s.hasCredentials() {
 		items, err := s.searchAPI(ctx, text)
 		if err == nil && len(items) > 0 {
 			return items, nil
@@ -119,6 +122,7 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 			Author    string `json:"author"`
 			Year      string `json:"year"`
 			Extension string `json:"extension"`
+			Language  string `json:"language"`
 			Filesize  int64  `json:"filesize"`
 			Hash      string `json:"hash"`
 			DL        string `json:"dl"`
@@ -141,6 +145,7 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 			Title:     book.Title,
 			Author:    book.Author,
 			Year:      book.Year,
+			Language:  book.Language,
 			Format:    ext,
 			SizeBytes: book.Filesize,
 			InfoURL:   fmt.Sprintf("%s/book/%d", base, book.ID),
@@ -150,57 +155,31 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 	return out, nil
 }
 
+func (s *Source) hasCredentials() bool {
+	return s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != ""
+}
+
 func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release, error) {
 	usable := false
 	lastProblem := ""
-	for _, mirror := range s.cfg.ZLibMirrors {
-		u := fmt.Sprintf("%s/s/%s", strings.TrimRight(mirror, "/"), url.PathEscape(query))
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
+	for _, mirror := range s.health.Usable(s.Name(), s.cfg.ZLibMirrors) {
+		items, ok, problem := s.searchMirrorHTML(ctx, mirror, query)
+		// With credentials the health state describes the API, not the pages.
+		if !s.hasCredentials() && ctx.Err() == nil {
+			s.health.Report(s.Name(), mirror, ok, problem)
 		}
-		if s.cfg.ZLibCookie != "" {
-			req.Header.Set("Cookie", s.cfg.ZLibCookie)
-		}
-		req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
-		// The client with the cookie jar: mirrors set a cookie on a redirect
-		// to the same URL, which loops forever without one.
-		resp, err := s.apiClient.Do(req)
-		if err != nil {
-			lastProblem = fmt.Sprintf("%s: %v", mirror, err)
-			continue
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if IsChallengePage(resp.StatusCode, body) {
-			lastProblem = fmt.Sprintf("%s answers with a browser check (HTTP %d, title %q)", mirror, resp.StatusCode, sources.PageTitle(body))
-			slog.Warn("zlib mirror answers with a browser check",
-				"mirror", mirror,
-				"status", resp.StatusCode,
-				"page_title", sources.PageTitle(body),
-			)
-			continue
-		}
-		if err != nil || resp.StatusCode >= 400 {
-			slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
-			lastProblem = fmt.Sprintf("%s: HTTP %d", mirror, resp.StatusCode)
-			continue
-		}
-		usable = true
-		items := ParseSearchHTML(string(body), mirror)
 		if len(items) > 0 {
 			return items, nil
 		}
-		slog.Info("zlib page had no result cards",
-			"mirror", mirror,
-			"status", resp.StatusCode,
-			"bytes", len(body),
-			"page_title", sources.PageTitle(body),
-		)
+		if ok {
+			usable = true
+		} else if problem != "" {
+			lastProblem = mirror + ": " + problem
+		}
 	}
 	if !usable && lastProblem != "" {
 		hint := ""
-		if s.cfg.ZLibEmail == "" || s.cfg.ZLibPassword == "" {
+		if !s.hasCredentials() {
 			hint = "; the html search may need ZLIB_EMAIL and ZLIB_PASSWORD (api search) or other ZLIB_MIRRORS"
 		}
 		return nil, fmt.Errorf("no zlib mirror returned a search page%s (last: %s)", hint, lastProblem)
@@ -208,17 +187,96 @@ func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release,
 	return nil, nil
 }
 
-var challengeTitleRe = regexp.MustCompile(`(?i)checking your browser|verifying|just a moment|attention required|ddos`)
-
-// IsChallengePage reports whether a mirror answered with an anti-bot
-// interstitial (a page that wants a browser to run JavaScript) instead of
-// content. ShelfBridge does not try to pass these.
-func IsChallengePage(status int, body []byte) bool {
-	if status != http.StatusServiceUnavailable && status != http.StatusForbidden && status < 510 {
-		return false
+// searchMirrorHTML asks one mirror's search page. ok is true when a real
+// page came back, with or without results.
+func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (items []model.Release, ok bool, problem string) {
+	u := fmt.Sprintf("%s/s/%s", strings.TrimRight(mirror, "/"), url.PathEscape(query))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false, err.Error()
 	}
-	return challengeTitleRe.MatchString(sources.PageTitle(body))
+	if s.cfg.ZLibCookie != "" {
+		req.Header.Set("Cookie", s.cfg.ZLibCookie)
+	}
+	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+	// The client with the cookie jar: mirrors set a cookie on a redirect
+	// to the same URL, which loops forever without one.
+	resp, err := s.apiClient.Do(req)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if IsChallengePage(resp.StatusCode, body) {
+		slog.Warn("zlib mirror answers with a browser check",
+			"mirror", mirror,
+			"status", resp.StatusCode,
+			"page_title", sources.PageTitle(body),
+		)
+		return nil, false, fmt.Sprintf("answers with a browser check (HTTP %d, title %q)", resp.StatusCode, sources.PageTitle(body))
+	}
+	if err != nil || resp.StatusCode >= 400 {
+		slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
+		return nil, false, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	items = ParseSearchHTML(string(body), mirror)
+	if len(items) == 0 {
+		slog.Info("zlib page had no result cards",
+			"mirror", mirror,
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"page_title", sources.PageTitle(body),
+		)
+	}
+	return items, true, ""
 }
+
+// CheckMirrors records which mirrors are usable: with credentials, the ones
+// whose API answers in JSON; without, the ones whose search page is served.
+func (s *Source) CheckMirrors(ctx context.Context) {
+	for _, mirror := range s.cfg.ZLibMirrors {
+		s.limit.Wait()
+		var ok bool
+		var problem string
+		if s.hasCredentials() {
+			ok, problem = s.probeAPI(ctx, mirror)
+		} else {
+			_, ok, problem = s.searchMirrorHTML(ctx, mirror, "test")
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		s.health.Report(s.Name(), mirror, ok, problem)
+	}
+}
+
+// probeAPI checks that the mirror's API endpoint answers in JSON. It does
+// not log in: an "access denied" JSON reply still shows the API is there.
+func (s *Source) probeAPI(ctx context.Context, mirror string) (bool, string) {
+	u := strings.TrimRight(mirror, "/") + "/eapi/book/search"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader("message=test&limit=1"))
+	if err != nil {
+		return false, err.Error()
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+	resp, err := s.apiClient.Do(req)
+	if err != nil {
+		return false, err.Error()
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
+		return true, ""
+	}
+	if IsChallengePage(resp.StatusCode, body) {
+		return false, fmt.Sprintf("api answers with a browser check (HTTP %d)", resp.StatusCode)
+	}
+	return false, fmt.Sprintf("api did not answer in JSON (HTTP %d, %s)", resp.StatusCode, resp.Header.Get("Content-Type"))
+}
+
+// IsChallengePage is sources.IsChallengePage.
+var IsChallengePage = sources.IsChallengePage
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
@@ -256,7 +314,7 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 
 func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, string, error) {
 	id := strings.Split(remoteKey, ":")[0]
-	for _, mirror := range s.cfg.ZLibMirrors {
+	for _, mirror := range s.health.Usable(s.Name(), s.cfg.ZLibMirrors) {
 		u := fmt.Sprintf("%s/dl/%s", strings.TrimRight(mirror, "/"), url.PathEscape(id))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -283,8 +341,8 @@ func (s *Source) apiBase() string {
 	if s.cfg.ZLibURL != "" {
 		return strings.TrimRight(s.cfg.ZLibURL, "/")
 	}
-	if len(s.cfg.ZLibMirrors) > 0 {
-		return strings.TrimRight(s.cfg.ZLibMirrors[0], "/")
+	if mirrors := s.health.Usable(s.Name(), s.cfg.ZLibMirrors); len(mirrors) > 0 {
+		return strings.TrimRight(mirrors[0], "/")
 	}
 	return ""
 }

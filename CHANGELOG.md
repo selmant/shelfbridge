@@ -4,6 +4,10 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+- Mirror health: mirrors are probed at startup and every `MIRROR_CHECK_INTERVAL`, dead ones are skipped, and the state is shown on `/ready`, in the log and as `shelfbridge_mirror_up`.
+- `EXCLUDE_AUDIOBOOKS` drops audiobook results and the audiobook category.
+- `LANGUAGES` keeps only results in the listed languages (`LANGUAGES_KEEP_UNKNOWN` for results without one). The Z-Library API results now carry their language.
+
 - LibGen: a mirror that does not answer with a LibGen search page is reported as a source error instead of an empty result.
 - Z-Library: the HTML search keeps cookies (no more redirect loop on mirrors that set one), and a browser-check page is reported as a source error.
 

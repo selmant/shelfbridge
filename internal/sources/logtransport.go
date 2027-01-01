@@ -103,6 +103,8 @@ func RedactURL(u *url.URL) string {
 	return c.String()
 }
 
+var challengeTitleRe = regexp.MustCompile(`(?i)checking your browser|verifying|just a moment|attention required|ddos`)
+
 var titleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // PageTitle returns the <title> of an HTML page, shortened for logs. It is

@@ -33,6 +33,11 @@ var (
 		Buckets: prometheus.DefBuckets,
 	}, []string{"source"})
 
+	MirrorUp = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "shelfbridge_mirror_up",
+		Help: "1 if the mirror last answered usefully, 0 if not.",
+	}, []string{"source", "mirror"})
+
 	DownloadRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "shelfbridge_download_requests_total",
 		Help: "Download requests by result.",
