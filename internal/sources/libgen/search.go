@@ -47,11 +47,16 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 		"/search.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
 	}
 
+	// A mirror that answers, but not with a LibGen search page, is a broken
+	// mirror (wrong site, block page), not an empty result.
+	sawSearchPage := false
+	lastProblem := ""
 	for _, mirror := range s.cfg.LibgenMirrors {
 		for _, pathFmt := range paths {
 			u := fmt.Sprintf("%s%s", strings.TrimRight(mirror, "/"), fmt.Sprintf(pathFmt, url.QueryEscape(text)))
 			resp, err := s.client.Get(ctx, u)
 			if err != nil {
+				lastProblem = fmt.Sprintf("%s: %v", mirror, err)
 				continue
 			}
 			body, err := io.ReadAll(resp.Body)
@@ -59,13 +64,24 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 			page := strings.SplitN(pathFmt, "?", 2)[0]
 			if err != nil || resp.StatusCode >= 400 {
 				slog.Warn("libgen mirror skipped", "mirror", mirror, "page", page, "status", resp.StatusCode, "err", err)
+				lastProblem = fmt.Sprintf("%s: HTTP %d", mirror, resp.StatusCode)
 				continue
 			}
 			items := ParseSearchHTML(string(body), mirror)
 			if len(items) > 0 {
 				return items, nil
 			}
-			slog.Info("libgen page had no result rows",
+			if IsSearchPage(string(body)) {
+				sawSearchPage = true
+				slog.Info("libgen page had no result rows",
+					"mirror", mirror,
+					"page", page,
+					"bytes", len(body),
+				)
+				continue
+			}
+			lastProblem = fmt.Sprintf("%s%s is not a LibGen search page (title %q)", mirror, page, sources.PageTitle(body))
+			slog.Warn("libgen mirror did not answer with a search page",
 				"mirror", mirror,
 				"page", page,
 				"status", resp.StatusCode,
@@ -74,8 +90,22 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 			)
 		}
 	}
+	if !sawSearchPage && lastProblem != "" {
+		return nil, fmt.Errorf("no libgen mirror returned a search page; check LIBGEN_MIRRORS (last: %s)", lastProblem)
+	}
 	return nil, nil
 }
+
+// IsSearchPage reports whether html is a LibGen search page (with or
+// without results) rather than some other site or a block page.
+func IsSearchPage(html string) bool {
+	return strings.Contains(html, "tablelibgen") ||
+		searchFormRe.MatchString(html) ||
+		legacyTableRe.MatchString(html)
+}
+
+var searchFormRe = regexp.MustCompile(`(?i)<input[^>]+name=["']?req["' >]`)
+var legacyTableRe = regexp.MustCompile(`(?i)<table[^>]+class=["']?c["' >]`)
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	md5 := strings.ToLower(strings.TrimSpace(remoteKey))

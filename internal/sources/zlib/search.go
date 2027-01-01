@@ -151,6 +151,8 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 }
 
 func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release, error) {
+	usable := false
+	lastProblem := ""
 	for _, mirror := range s.cfg.ZLibMirrors {
 		u := fmt.Sprintf("%s/s/%s", strings.TrimRight(mirror, "/"), url.PathEscape(query))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -160,16 +162,31 @@ func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release,
 		if s.cfg.ZLibCookie != "" {
 			req.Header.Set("Cookie", s.cfg.ZLibCookie)
 		}
-		resp, err := s.client.Do(req)
+		req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
+		// The client with the cookie jar: mirrors set a cookie on a redirect
+		// to the same URL, which loops forever without one.
+		resp, err := s.apiClient.Do(req)
 		if err != nil {
+			lastProblem = fmt.Sprintf("%s: %v", mirror, err)
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil || resp.StatusCode >= 400 {
-			slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
+		if IsChallengePage(resp.StatusCode, body) {
+			lastProblem = fmt.Sprintf("%s answers with a browser check (HTTP %d, title %q)", mirror, resp.StatusCode, sources.PageTitle(body))
+			slog.Warn("zlib mirror answers with a browser check",
+				"mirror", mirror,
+				"status", resp.StatusCode,
+				"page_title", sources.PageTitle(body),
+			)
 			continue
 		}
+		if err != nil || resp.StatusCode >= 400 {
+			slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
+			lastProblem = fmt.Sprintf("%s: HTTP %d", mirror, resp.StatusCode)
+			continue
+		}
+		usable = true
 		items := ParseSearchHTML(string(body), mirror)
 		if len(items) > 0 {
 			return items, nil
@@ -181,7 +198,26 @@ func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release,
 			"page_title", sources.PageTitle(body),
 		)
 	}
+	if !usable && lastProblem != "" {
+		hint := ""
+		if s.cfg.ZLibEmail == "" || s.cfg.ZLibPassword == "" {
+			hint = "; the html search may need ZLIB_EMAIL and ZLIB_PASSWORD (api search) or other ZLIB_MIRRORS"
+		}
+		return nil, fmt.Errorf("no zlib mirror returned a search page%s (last: %s)", hint, lastProblem)
+	}
 	return nil, nil
+}
+
+var challengeTitleRe = regexp.MustCompile(`(?i)checking your browser|verifying|just a moment|attention required|ddos`)
+
+// IsChallengePage reports whether a mirror answered with an anti-bot
+// interstitial (a page that wants a browser to run JavaScript) instead of
+// content. ShelfBridge does not try to pass these.
+func IsChallengePage(status int, body []byte) bool {
+	if status != http.StatusServiceUnavailable && status != http.StatusForbidden && status < 510 {
+		return false
+	}
+	return challengeTitleRe.MatchString(sources.PageTitle(body))
 }
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
