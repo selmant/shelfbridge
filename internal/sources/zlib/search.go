@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,15 +23,15 @@ import (
 )
 
 type Source struct {
-	cfg         config.Config
-	client      *sources.HTTPClient
-	apiClient   *http.Client
-	limit       *sources.RateLimiter
-	mu          sync.Mutex
-	loggedIn    bool
-	sessionTS   time.Time
-	personalURL string
-	health      *sources.Health
+	cfg       config.Config
+	client    *sources.HTTPClient
+	apiClient *http.Client
+	limit     *sources.RateLimiter
+	mu        sync.Mutex
+	loggedIn  bool
+	sessionTS time.Time
+	links     map[string]cachedLink
+	health    *sources.Health
 }
 
 // New builds the adapter. health may be nil.
@@ -117,15 +118,17 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 
 	var payload struct {
 		Books []struct {
-			ID        int    `json:"id"`
-			Title     string `json:"title"`
-			Author    string `json:"author"`
-			Year      string `json:"year"`
-			Extension string `json:"extension"`
-			Language  string `json:"language"`
-			Filesize  int64  `json:"filesize"`
-			Hash      string `json:"hash"`
-			DL        string `json:"dl"`
+			ID        flexString `json:"id"`
+			Title     string     `json:"title"`
+			Author    string     `json:"author"`
+			Year      flexString `json:"year"`
+			MD5       string     `json:"md5"`
+			Href      string     `json:"href"`
+			Extension string     `json:"extension"`
+			Language  string     `json:"language"`
+			Filesize  int64      `json:"filesize"`
+			Hash      string     `json:"hash"`
+			DL        string     `json:"dl"`
 		} `json:"books"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -135,20 +138,29 @@ func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, 
 	out := make([]model.Release, 0, len(payload.Books))
 	for _, book := range payload.Books {
 		ext := strings.ToLower(strings.TrimSpace(book.Extension))
-		key := fmt.Sprintf("%d", book.ID)
+		key := string(book.ID)
 		if book.Hash != "" {
-			key = fmt.Sprintf("%d:%s", book.ID, book.Hash)
+			key = key + ":" + book.Hash
+		}
+		year := string(book.Year)
+		if year == "0" {
+			year = ""
+		}
+		infoURL := book.Href
+		if infoURL == "" {
+			infoURL = fmt.Sprintf("%s/book/%s", base, book.ID)
 		}
 		out = append(out, model.Release{
 			Source:    model.SourceZLib,
 			RemoteKey: key,
 			Title:     book.Title,
 			Author:    book.Author,
-			Year:      book.Year,
+			Year:      year,
 			Language:  book.Language,
 			Format:    ext,
 			SizeBytes: book.Filesize,
-			InfoURL:   fmt.Sprintf("%s/book/%d", base, book.ID),
+			MD5:       strings.ToLower(book.MD5),
+			InfoURL:   infoURL,
 			Category:  model.CategoryForFormat(ext),
 		})
 	}
@@ -289,17 +301,23 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 	return s.resolveHTML(ctx, remoteKey)
 }
 
+// resolveAPI asks the API for a download link. Creating a link counts
+// against the account's daily download limit (asking again for the same book
+// does not), and the link is only valid for a few minutes, so it is cached
+// until shortly before it expires.
 func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, string, error) {
+	id, hash, ok := strings.Cut(remoteKey, ":")
+	if !ok || id == "" || hash == "" {
+		return "", "", fmt.Errorf("zlib key %q has no book hash (result did not come from the api)", remoteKey)
+	}
+	if link, name, ok := s.cachedLink(remoteKey); ok {
+		return link, name, nil
+	}
 	if err := s.login(ctx); err != nil {
 		return "", "", err
 	}
-	id := strings.Split(remoteKey, ":")[0]
-	base := s.personalURL
-	if base == "" {
-		base = s.apiBase()
-	}
-	dlURL := fmt.Sprintf("%s/dl/%s", strings.TrimRight(base, "/"), id)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	fileURL := fmt.Sprintf("%s/eapi/book/%s/%s/file", s.apiBase(), url.PathEscape(id), url.PathEscape(hash))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -309,7 +327,103 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 		return "", "", err
 	}
 	defer resp.Body.Close()
-	return resp.Request.URL.String(), remoteKey + ".epub", nil
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", "", err
+	}
+	var payload struct {
+		Success flexString `json:"success"`
+		Error   string     `json:"error"`
+		File    struct {
+			DownloadLink  string `json:"downloadLink"`
+			Extension     string `json:"extension"`
+			AllowDownload *bool  `json:"allowDownload"`
+		} `json:"file"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", "", fmt.Errorf("zlib file info HTTP %d: %w", resp.StatusCode, err)
+	}
+	if payload.Error != "" {
+		return "", "", fmt.Errorf("zlib file info: %s", payload.Error)
+	}
+	if payload.File.AllowDownload != nil && !*payload.File.AllowDownload {
+		return "", "", fmt.Errorf("zlib does not allow this download (daily limit reached?)")
+	}
+	if payload.File.DownloadLink == "" {
+		return "", "", fmt.Errorf("zlib file info HTTP %d without a download link", resp.StatusCode)
+	}
+	ext := strings.ToLower(strings.TrimSpace(payload.File.Extension))
+	if ext == "" {
+		ext = "epub"
+	}
+	name := id + "." + ext
+	s.cacheLink(remoteKey, payload.File.DownloadLink, name)
+	slog.Info("zlib download link created", "key", remoteKey, "extension", ext)
+	return payload.File.DownloadLink, name, nil
+}
+
+type cachedLink struct {
+	url, name string
+	until     time.Time
+}
+
+func (s *Source) cachedLink(key string) (string, string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.links[key]
+	if !ok || time.Now().After(c.until) {
+		delete(s.links, key)
+		return "", "", false
+	}
+	return c.url, c.name, true
+}
+
+func (s *Source) cacheLink(key, link, name string) {
+	until := time.Now().Add(2 * time.Minute)
+	if u, err := url.Parse(link); err == nil {
+		if secs, err := strconv.ParseInt(u.Query().Get("expires"), 10, 64); err == nil {
+			// "expires" is a lifetime in seconds on current mirrors; accept a unix time too.
+			exp := time.Now().Add(time.Duration(secs) * time.Second)
+			if secs > 1_000_000_000 {
+				exp = time.Unix(secs, 0)
+			}
+			if exp = exp.Add(-30 * time.Second); exp.After(time.Now()) {
+				until = exp
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.links == nil {
+		s.links = make(map[string]cachedLink)
+	}
+	for k, c := range s.links {
+		if time.Now().After(c.until) {
+			delete(s.links, k)
+		}
+	}
+	s.links[key] = cachedLink{url: link, name: name, until: until}
+}
+
+// flexString reads a JSON string, number or null as text: the API sends
+// numbers where it once sent strings.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	raw := strings.TrimSpace(string(b))
+	switch {
+	case raw == "null":
+		*f = ""
+	case strings.HasPrefix(raw, `"`):
+		var v string
+		if err := json.Unmarshal(b, &v); err != nil {
+			return err
+		}
+		*f = flexString(v)
+	default:
+		*f = flexString(raw)
+	}
+	return nil
 }
 
 func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, string, error) {
@@ -395,22 +509,6 @@ func (s *Source) login(ctx context.Context) error {
 	s.loggedIn = true
 	s.sessionTS = time.Now()
 
-	dreq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eapi/info/domains", nil)
-	dreq.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
-	dresp, err := s.apiClient.Do(dreq)
-	if err == nil {
-		defer dresp.Body.Close()
-		var domains struct {
-			Success bool     `json:"success"`
-			Domains []string `json:"domains"`
-		}
-		if json.NewDecoder(dresp.Body).Decode(&domains) == nil && domains.Success && len(domains.Domains) > 0 {
-			s.personalURL = "https://" + domains.Domains[0]
-		}
-	}
-	if s.personalURL == "" {
-		s.personalURL = base
-	}
 	return nil
 }
 

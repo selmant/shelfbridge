@@ -2,6 +2,7 @@ package zlib
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,5 +109,95 @@ func TestCheckMirrorsWithCredentialsProbesTheAPI(t *testing.T) {
 	}
 	if src.apiBase() != api.URL {
 		t.Fatalf("apiBase = %q, want the healthy mirror", src.apiBase())
+	}
+}
+
+// fakeAPI imitates the parts of the account API the adapter uses.
+func fakeAPI(t *testing.T, fileCalls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/rpc.php":
+			http.SetCookie(w, &http.Cookie{Name: "remix_userid", Value: "1", Path: "/"})
+			_, _ = w.Write([]byte(`{"errors":[],"response":{"user_id":1,"user_key":"k"}}`))
+		case r.URL.Path == "/eapi/book/search":
+			if _, err := r.Cookie("remix_userid"); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":0,"error":"Access denied"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":1,"books":[
+				{"id":115763862,"title":"Dune","author":"Herbert, Frank","year":1965,"language":"English",
+				 "filesize":1130161,"extension":"EPUB","md5":"5C04C51CE66DE8B6D996C98DB60597FC",
+				 "href":"https://example.org/book/x","hash":"1d57a4","dl":"/dl/abc"},
+				{"id":"42","title":"Old style","author":"A","year":"","language":"italian",
+				 "filesize":10,"extension":"pdf","hash":"ffff"}]}`))
+		case r.URL.Path == "/eapi/book/115763862/1d57a4/file":
+			fileCalls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"success":1,"file":{"downloadLink":"%s/cdn/dune.epub?expires=300","extension":"epub","allowDownload":true}}`, srv.URL)
+		case r.URL.Path == "/eapi/book/42/ffff/file":
+			_, _ = w.Write([]byte(`{"success":1,"file":{"downloadLink":"","allowDownload":false}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"success":0,"error":"not found"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newAPISource(mirror string) *Source {
+	cfg := config.Config{
+		ZLibMirrors: []string{mirror}, SearchTimeout: 5 * time.Second, HTTPUserAgent: "test",
+		ZLibEmail: "a@example.org", ZLibPassword: "x",
+	}
+	return New(cfg, sources.NewHTTPClient(cfg), nil)
+}
+
+func TestSearchAPIReadsNumbersAndStrings(t *testing.T) {
+	var calls atomic.Int32
+	src := newAPISource(fakeAPI(t, &calls).URL)
+
+	items, err := src.Search(context.Background(), sources.Query{Text: "dune"})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+	a, b := items[0], items[1]
+	if a.RemoteKey != "115763862:1d57a4" || a.Year != "1965" || a.Format != "epub" || a.Language != "English" ||
+		a.MD5 != "5c04c51ce66de8b6d996c98db60597fc" || a.SizeBytes != 1130161 || a.InfoURL != "https://example.org/book/x" {
+		t.Fatalf("first book: %+v", a)
+	}
+	if b.RemoteKey != "42:ffff" || b.Year != "" || b.Format != "pdf" {
+		t.Fatalf("second book: %+v", b)
+	}
+}
+
+func TestResolveAPICachesTheLink(t *testing.T) {
+	var calls atomic.Int32
+	srv := fakeAPI(t, &calls)
+	src := newAPISource(srv.URL)
+
+	for i := 0; i < 3; i++ {
+		link, name, err := src.Resolve(context.Background(), "115763862:1d57a4")
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if link != srv.URL+"/cdn/dune.epub?expires=300" || name != "115763862.epub" {
+			t.Fatalf("link=%q name=%q", link, name)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("download link requested %d times, want 1 (each request can cost a daily download)", n)
+	}
+}
+
+func TestResolveAPIReportsRefusedDownload(t *testing.T) {
+	var calls atomic.Int32
+	src := newAPISource(fakeAPI(t, &calls).URL)
+	_, _, err := src.resolveAPI(context.Background(), "42:ffff")
+	if err == nil || !strings.Contains(err.Error(), "daily limit") {
+		t.Fatalf("expected a refusal, got %v", err)
 	}
 }

@@ -96,6 +96,19 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && req.Header.Get("Range") != "" {
+		// Some CDNs refuse ranges they could serve (seen: "bytes=0-1023" on a
+		// 600 kB file). Ask for the whole file and cut the range out here.
+		slog.Info("upstream refused the byte range, fetching the whole file", "id", id, "source", grab.Source, "range", req.Header.Get("Range"))
+		resp.Body.Close()
+		req.Header.Del("Range")
+		resp, err = h.client.Do(req)
+		if err != nil {
+			fail(err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		fail(fmt.Sprintf("upstream status %d", resp.StatusCode), http.StatusBadGateway)
 		return

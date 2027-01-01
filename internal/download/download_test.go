@@ -259,3 +259,37 @@ func TestServeFilePassesBinary(t *testing.T) {
 		t.Fatalf("body = %q want %q", rec.Body.Bytes(), payload)
 	}
 }
+
+func TestServeFileRetriesWithoutRangeOn416(t *testing.T) {
+	content := []byte("PK0123456789abcdefghij")
+	var ranged, whole int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			ranged++
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		whole++
+		w.Header().Set("Content-Type", "application/epub+zip")
+		_, _ = w.Write(content)
+	}))
+	defer srv.Close()
+
+	store := NewStore(time.Hour)
+	id, err := store.Put(PendingGrab{DirectURL: srv.URL, Filename: "book.epub", SizeBytes: int64(len(content))})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	h := NewHandler(config.Config{MaxWebseedBytes: 1 << 20}, store, sources.Registry{}, srv.Client())
+	req := httptest.NewRequest(http.MethodGet, "/file/"+id, nil)
+	req.Header.Set("Range", "bytes=2-5")
+	rec := httptest.NewRecorder()
+	h.ServeFile(rec, req, id)
+
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "0123" {
+		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
+	}
+	if ranged != 1 || whole != 1 {
+		t.Fatalf("upstream asked %d times with a range and %d without", ranged, whole)
+	}
+}

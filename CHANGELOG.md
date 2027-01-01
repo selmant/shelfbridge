@@ -4,6 +4,9 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+- Z-Library API: search results parse again (the API now sends numbers for `id` and `year`), carry MD5, language and year, and downloads use the `/eapi/book/{id}/{hash}/file` link, cached until it expires because each new link counts against the account's daily limit.
+- Webseed proxy: when the upstream answers 416 to a byte range, the whole file is fetched and the range is cut out locally.
+
 - Mirror health: mirrors are probed at startup and every `MIRROR_CHECK_INTERVAL`, dead ones are skipped, and the state is shown on `/ready`, in the log and as `shelfbridge_mirror_up`.
 - `EXCLUDE_AUDIOBOOKS` drops audiobook results and the audiobook category.
 - `LANGUAGES` keeps only results in the listed languages (`LANGUAGES_KEEP_UNKNOWN` for results without one). The Z-Library API results now carry their language.
