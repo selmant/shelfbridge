@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,17 @@ func newCache(t *testing.T) *fileCache {
 
 func to(url string) upstream {
 	return upstream{resolve: func(context.Context) (string, error) { return url, nil }}
+}
+
+// read gets a file from the cache and returns its content.
+func read(c *fileCache, ctx context.Context, key string, wait time.Duration, from upstream) (string, error) {
+	f, err := c.get(ctx, key, wait, from)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	return string(data), err
 }
 
 func dirNames(t *testing.T, dir string) string {
@@ -109,11 +121,11 @@ func TestCancelledRequestDoesNotStopTheTransfer(t *testing.T) {
 	c := newCache(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := c.get(ctx, "k", time.Second, to(srv.URL)); !errors.Is(err, context.Canceled) {
+	if _, err := read(c, ctx, "k", time.Second, to(srv.URL)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 	finish()
-	if _, err := c.get(context.Background(), "k", 5*time.Second, to("http://unused.invalid")); err != nil {
+	if _, err := read(c, context.Background(), "k", 5*time.Second, to("http://unused.invalid")); err != nil {
 		t.Fatalf("the first transfer should have finished: %v", err)
 	}
 }
@@ -128,13 +140,13 @@ func TestFailedTransferIsRetriedAndLeavesNoFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := newCache(t)
-	if _, err := c.get(context.Background(), "k", 5*time.Second, to(srv.URL)); err == nil {
+	if _, err := read(c, context.Background(), "k", 5*time.Second, to(srv.URL)); err == nil {
 		t.Fatal("a truncated file was accepted")
 	}
 	if got := dirNames(t, c.dir); got != "" {
 		t.Fatalf("left behind: %q", got)
 	}
-	if _, err := c.get(context.Background(), "k", 5*time.Second, to(srv.URL)); err != nil {
+	if _, err := read(c, context.Background(), "k", 5*time.Second, to(srv.URL)); err != nil {
 		t.Fatalf("second try: %v", err)
 	}
 }
@@ -150,7 +162,7 @@ func TestStalledTransferIsGivenUp(t *testing.T) {
 	defer close(stop)
 	c := newCache(t)
 	c.stall = 100 * time.Millisecond
-	_, err := c.get(context.Background(), "k", 5*time.Second, to(srv.URL))
+	_, err := read(c, context.Background(), "k", 5*time.Second, to(srv.URL))
 	if err == nil || !strings.Contains(err.Error(), "no data for") {
 		t.Fatalf("err = %v", err)
 	}
@@ -165,7 +177,7 @@ func TestOversizedFileIsRefusedWithoutContentLength(t *testing.T) {
 	defer srv.Close()
 	c := newCache(t)
 	c.maxBytes = 1000
-	_, err := c.get(context.Background(), "k", 5*time.Second, to(srv.URL))
+	_, err := read(c, context.Background(), "k", 5*time.Second, to(srv.URL))
 	if err == nil || !strings.Contains(err.Error(), "max size") {
 		t.Fatalf("err = %v", err)
 	}
@@ -222,14 +234,14 @@ func TestWrongFileIsNotKept(t *testing.T) {
 			c.from.resolve = to(srv.URL).resolve
 			cache := newCache(t)
 			bad.Store("too many connections, try again later")
-			if _, err := cache.get(context.Background(), "k", 5*time.Second, c.from); (err == nil) != c.ok {
+			if _, err := read(cache, context.Background(), "k", 5*time.Second, c.from); (err == nil) != c.ok {
 				t.Fatalf("first grab: %v", err)
 			}
-			path, err := cache.get(context.Background(), "k", 5*time.Second, c.from)
+			data, err := read(cache, context.Background(), "k", 5*time.Second, c.from)
 			if err != nil {
 				t.Fatalf("second grab: %v", err)
 			}
-			if data, _ := os.ReadFile(path); !c.ok && string(data) != book {
+			if !c.ok && data != book {
 				t.Fatalf("kept %q", data)
 			}
 		})
@@ -251,11 +263,12 @@ func TestMakeRoomDeletesLeastRecentlyUsed(t *testing.T) {
 		_, err := os.Stat(filepath.Join(c.dir, name))
 		return err == nil
 	}
-	c.makeRoom(0, "")
+	c.makeRoom("")
 	if exists("old.book") || !exists("mid.book") || !exists("new.book") {
 		t.Fatal("want only the oldest file gone")
 	}
-	c.makeRoom(1000, filepath.Join(c.dir, "mid.book"))
+	c.maxTotal = 50
+	c.makeRoom(filepath.Join(c.dir, "mid.book"))
 	if !exists("mid.book") || exists("new.book") {
 		t.Fatal("the file just fetched must stay, whatever its size")
 	}
@@ -279,7 +292,7 @@ func TestTransfersAreLimited(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := c.get(context.Background(), strconv.Itoa(i), 5*time.Second, to(srv.URL)); err != nil {
+			if _, err := read(c, context.Background(), strconv.Itoa(i), 5*time.Second, to(srv.URL)); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -291,7 +304,7 @@ func TestTransfersAreLimited(t *testing.T) {
 }
 
 func TestErrorsDoNotContainTheDownloadKey(t *testing.T) {
-	_, err := newCache(t).get(context.Background(), "k", 5*time.Second, to("http://127.0.0.1:1/get.php?key=ONETIME"))
+	_, err := read(newCache(t), context.Background(), "k", 5*time.Second, to("http://127.0.0.1:1/get.php?key=ONETIME"))
 	if err == nil || strings.Contains(err.Error(), "ONETIME") {
 		t.Fatalf("err = %v", err)
 	}
@@ -342,5 +355,54 @@ func TestOriginModeFallsBackToOwnWebseed(t *testing.T) {
 	NewHandler(cfg, store, reg, http.DefaultClient).ServeDownload(rec, httptest.NewRequest(http.MethodGet, "/download/"+id, nil), id)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/file/") {
 		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
+	}
+}
+
+// Many grabs with room for few files: none may lose its file to another.
+func TestEvictionNeverBreaksAGrab(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(append([]byte("PK"), make([]byte, 998)...))
+	}))
+	defer srv.Close()
+	c := newCache(t)
+	c.maxTotal = 2000
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 25 {
+				key := strconv.Itoa((worker + i) % 6)
+				if data, err := read(c, context.Background(), key, 5*time.Second, to(srv.URL)); err != nil || len(data) != 1000 {
+					t.Errorf("%d bytes, err=%v", len(data), err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	c.makeRoom("")
+	if got := dirNames(t, c.dir); got != ".book .book" {
+		t.Fatalf("left: %q", got)
+	}
+}
+
+func TestMakeRoomCountsRunningTransfers(t *testing.T) {
+	c := newCache(t)
+	c.maxTotal = 1000
+	for _, name := range []string{"a.book", "b.part"} {
+		if err := os.WriteFile(filepath.Join(c.dir, name), make([]byte, 100), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part := filepath.Join(c.dir, "b.part")
+	c.reserve(part, 900)
+	c.makeRoom("")
+	if got := dirNames(t, c.dir); got != ".book .part" {
+		t.Fatalf("exactly fits, but left: %q", got)
+	}
+	c.reserve(part, 950)
+	c.makeRoom("")
+	if got := dirNames(t, c.dir); got != ".part" {
+		t.Fatalf("left: %q", got)
 	}
 }

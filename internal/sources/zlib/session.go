@@ -28,13 +28,17 @@ func apiError(status int, body []byte) error {
 		Success flexString `json:"success"`
 		Error   flexString `json:"error"`
 	}
-	_ = json.Unmarshal(body, &reply) // not JSON: the status decides
+	jsonErr := json.Unmarshal(body, &reply)
 	text := string(reply.Error)
 	switch {
 	case status == http.StatusUnauthorized,
-		status == http.StatusBadRequest && text == "",
+		status == http.StatusBadRequest && text == "" && (jsonErr == nil || len(body) == 0),
 		loginErrorRe.MatchString(text):
 		return fmt.Errorf("HTTP %d %s: %w", status, text, errSessionRefused)
+	case jsonErr != nil:
+		return noReply(fmt.Errorf("HTTP %d without an api reply (browser check?)", status))
+	case status >= http.StatusInternalServerError:
+		return noReply(fmt.Errorf("HTTP %d %s", status, text))
 	case status != http.StatusOK || text != "":
 		return fmt.Errorf("HTTP %d %s", status, text)
 	case reply.Success == "0" || reply.Success == "false":
@@ -106,7 +110,7 @@ func (s *Source) restoreSession() {
 		return
 	}
 	u, err := url.Parse(saved.Base)
-	if err != nil || !s.isAPIMirror(saved.Base) || saved.Account != s.accountHash() || len(saved.Cookies) == 0 {
+	if err != nil || !slices.Contains(s.apiMirrors(), saved.Base) || saved.Account != s.accountHash() || len(saved.Cookies) == 0 {
 		return
 	}
 	cookies := make([]*http.Cookie, 0, len(saved.Cookies))
@@ -117,13 +121,6 @@ func (s *Source) restoreSession() {
 	s.logins++
 	s.sessions[saved.Base] = s.logins
 	slog.Info("zlib session restored")
-}
-
-func (s *Source) isAPIMirror(base string) bool {
-	if s.cfg.ZLibURL != "" {
-		return base == s.apiBase()
-	}
-	return slices.Contains(s.cfg.ZLibMirrors, base)
 }
 
 // dropSession forgets the refused session, unless another request has

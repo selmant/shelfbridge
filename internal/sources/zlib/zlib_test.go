@@ -107,8 +107,8 @@ func TestCheckMirrorsWithCredentialsProbesTheAPI(t *testing.T) {
 	if !health.IsDown(src.Name(), walled.URL) || health.IsDown(src.Name(), api.URL) {
 		t.Fatalf("state = %+v, want only the mirror whose API answers up", health.Snapshot())
 	}
-	if src.apiBase() != api.URL {
-		t.Fatalf("apiBase = %q, want the healthy mirror", src.apiBase())
+	if got := src.apiMirrors()[0]; got != api.URL {
+		t.Fatalf("first api mirror = %q, want the healthy one", got)
 	}
 }
 
@@ -219,7 +219,6 @@ func TestAPIUsesHealthyMirrorWithLoadedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := New(cfg, sources.NewHTTPClient(cfg), sources.NewHealth())
-	_, _ = src.Search(context.Background(), sources.Query{Text: "dune"}) // finds out that the first is dead
 	items, err := src.Search(context.Background(), sources.Query{Text: "dune"})
 	if err != nil || len(items) != 2 {
 		t.Fatalf("items=%d err=%v", len(items), err)
@@ -244,5 +243,83 @@ func TestEmptyAPIResultIsNotAnError(t *testing.T) {
 	items, err := newAPISource(srv.URL).Search(context.Background(), sources.Query{Text: "dune"})
 	if err != nil || len(items) != 0 || pages.Load() != 0 {
 		t.Fatalf("items=%d err=%v pages=%d", len(items), err, pages.Load())
+	}
+}
+
+// Whatever is wrong with the first mirror, searches and grabs must go on with
+// the second, and remember it.
+func TestAPIFailsOverToNextMirror(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	for name, broken := range map[string]http.HandlerFunc{
+		"unreachable": nil,
+		"browser check": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<title>Checking your browser</title>`))
+		},
+		"parked page": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`<html>for sale</html>`)) },
+		"cut off": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte(`{"resp`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			first := dead.URL
+			if broken != nil {
+				srv := httptest.NewServer(broken)
+				defer srv.Close()
+				first = srv.URL
+			}
+			cfg := config.Config{
+				ZLibMirrors: []string{first, fakeAPI(t, &calls).URL}, SearchTimeout: 5 * time.Second,
+				ZLibEmail: "a@example.org", ZLibPassword: "x",
+			}
+			health := sources.NewHealth()
+			src := New(cfg, sources.NewHTTPClient(cfg), health)
+			if _, _, err := src.Resolve(context.Background(), "115763862:1d57a4"); err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if !health.IsDown(src.Name(), first) {
+				t.Error("broken mirror not marked down")
+			}
+			health.Report(src.Name(), cfg.ZLibMirrors[1], false, "stale") // both down: all are tried
+			if items, err := src.Search(context.Background(), sources.Query{Text: "dune"}); err != nil || len(items) != 2 {
+				t.Fatalf("items=%d err=%v", len(items), err)
+			}
+		})
+	}
+}
+
+func TestHangingLoginDoesNotBlockOtherMirror(t *testing.T) {
+	var calls atomic.Int32
+	stop := make(chan struct{})
+	started := make(chan struct{}, 1)
+	hang := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		started <- struct{}{}
+		<-stop
+	}))
+	defer hang.Close()
+	defer close(stop)
+	good := fakeAPI(t, &calls).URL
+	cfg := config.Config{
+		ZLibMirrors: []string{hang.URL, good}, SearchTimeout: 5 * time.Second,
+		ZLibEmail: "a@example.org", ZLibPassword: "x",
+	}
+	src := New(cfg, sources.NewHTTPClient(cfg), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = src.login(ctx, hang.URL) }()
+	<-started
+
+	quick, done := context.WithTimeout(context.Background(), 2*time.Second)
+	defer done()
+	if _, err := src.login(quick, good); err != nil {
+		t.Fatalf("other mirror blocked: %v", err)
+	}
+	short, done2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer done2()
+	if _, err := src.login(short, hang.URL); err == nil {
+		t.Fatal("waiting for a login must end with the request")
 	}
 }

@@ -31,6 +31,7 @@ type Source struct {
 	mu        sync.Mutex
 	sessions  map[string]int // mirror -> number of the login that is in use
 	logins    int
+	loginBusy map[string]chan struct{} // held while logging in to the mirror
 	links     map[string]cachedLink
 	health    *sources.Health
 }
@@ -52,6 +53,12 @@ func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) 
 		health:    health,
 		limit:     sources.NewRateLimiter(500 * time.Millisecond),
 		sessions:  make(map[string]int),
+		loginBusy: make(map[string]chan struct{}),
+	}
+	if s.hasCredentials() {
+		health.Register(s.Name(), s.apiMirrors())
+	} else {
+		health.Register(s.Name(), cfg.ZLibMirrors)
 	}
 	s.restoreSession()
 	return s
@@ -77,39 +84,64 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 }
 
 func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, error) {
-	base := s.apiBase()
-	start := time.Now()
 	var items []model.Release
-	err := s.withSession(ctx, base, func() (err error) {
+	err := s.onAPI(ctx, func(base string) (err error) {
 		items, err = s.searchAPIOnce(ctx, base, query)
 		return err
 	})
-	// Only a mirror that did not answer is down; an error it reports itself
-	// (a wrong password, say) shows that its API is there.
-	var unreachable *url.Error
-	if err == nil {
-		s.health.Report(s.Name(), base, true, "")
-	} else if errors.As(err, &unreachable) && sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
-		s.health.Report(s.Name(), base, false, sources.StripURL(err).Error())
-	}
 	return items, err
+}
+
+// noReplyError is the failure of a mirror to give any API reply: it cannot
+// be reached, breaks off, or sends a page (a browser check, say).
+type noReplyError struct{ err error }
+
+func (e noReplyError) Error() string { return e.err.Error() }
+func (e noReplyError) Unwrap() error { return e.err }
+
+// noReply also drops the URL from err.
+func noReply(err error) error { return noReplyError{sources.StripURL(err)} }
+
+// onAPI makes an API call on the first mirror that gives a reply. An error
+// the API itself reports is final: the other mirrors would say the same.
+func (s *Source) onAPI(ctx context.Context, call func(base string) error) error {
+	err := errors.New("no zlib api mirror configured")
+	for _, base := range s.apiMirrors() {
+		start := time.Now()
+		err = s.withSession(ctx, base, call)
+		var down noReplyError
+		switch {
+		case !errors.As(err, &down):
+			if err == nil || ctx.Err() == nil {
+				s.health.Report(s.Name(), base, true, "")
+			}
+			return err
+		case sources.Conclusive(ctx, start, s.cfg.SearchTimeout):
+			s.health.Report(s.Name(), base, false, down.Error())
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		slog.Warn("zlib api mirror gave no reply", "mirror", sources.MirrorName(base), "err", err)
+	}
+	return err
 }
 
 // withSession runs call with a login on base. If the API refuses the
 // session, it logs in and tries once more.
-func (s *Source) withSession(ctx context.Context, base string, call func() error) error {
-	var err error
-	for range 2 {
-		session, lerr := s.login(ctx, base)
-		if lerr != nil {
-			return lerr
-		}
-		if err = call(); !errors.Is(err, errSessionRefused) {
-			return err
-		}
-		s.dropSession(base, session)
+func (s *Source) withSession(ctx context.Context, base string, call func(base string) error) error {
+	session, err := s.login(ctx, base)
+	if err != nil {
+		return err
 	}
-	return err
+	if err = call(base); !errors.Is(err, errSessionRefused) {
+		return err
+	}
+	s.dropSession(base, session)
+	if _, err = s.login(ctx, base); err != nil {
+		return err
+	}
+	return call(base)
 }
 
 func (s *Source) searchAPIOnce(ctx context.Context, base, query string) ([]model.Release, error) {
@@ -128,12 +160,12 @@ func (s *Source) searchAPIOnce(ctx context.Context, base, query string) ([]model
 
 	resp, err := s.apiClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, noReply(err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, noReply(err)
 	}
 	if err := apiError(resp.StatusCode, body); err != nil {
 		return nil, fmt.Errorf("zlib search: %w", err)
@@ -214,7 +246,7 @@ func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release,
 		if ok {
 			usable = true
 		} else if problem != "" {
-			lastProblem = mirror + ": " + problem
+			lastProblem = sources.MirrorName(mirror) + ": " + problem
 		}
 	}
 	if !usable && lastProblem != "" {
@@ -233,7 +265,7 @@ func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (it
 	u := fmt.Sprintf("%s/s/%s", strings.TrimRight(mirror, "/"), url.PathEscape(query))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, false, err.Error()
+		return nil, false, sources.StripURL(err).Error()
 	}
 	if s.cfg.ZLibCookie != "" {
 		req.Header.Set("Cookie", s.cfg.ZLibCookie)
@@ -249,20 +281,20 @@ func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (it
 	resp.Body.Close()
 	if IsChallengePage(resp.StatusCode, body) {
 		slog.Warn("zlib mirror answers with a browser check",
-			"mirror", mirror,
+			"mirror", sources.MirrorName(mirror),
 			"status", resp.StatusCode,
 			"page_title", sources.PageTitle(body),
 		)
 		return nil, false, fmt.Sprintf("answers with a browser check (HTTP %d, title %q)", resp.StatusCode, sources.PageTitle(body))
 	}
 	if err != nil || resp.StatusCode >= 400 {
-		slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
+		slog.Warn("zlib mirror skipped", "mirror", sources.MirrorName(mirror), "status", resp.StatusCode, "err", err)
 		return nil, false, fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
 	items = ParseSearchHTML(string(body), mirror)
 	if len(items) == 0 {
 		slog.Info("zlib page had no result cards",
-			"mirror", mirror,
+			"mirror", sources.MirrorName(mirror),
 			"status", resp.StatusCode,
 			"bytes", len(body),
 			"page_title", sources.PageTitle(body),
@@ -275,8 +307,8 @@ func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (it
 // whose API answers in JSON; without, the ones whose search page is served.
 func (s *Source) CheckMirrors(ctx context.Context) {
 	mirrors := s.cfg.ZLibMirrors
-	if s.hasCredentials() && s.cfg.ZLibURL != "" {
-		mirrors = []string{s.cfg.ZLibURL} // the only API base in use
+	if s.hasCredentials() {
+		mirrors = s.apiMirrors()
 	}
 	for _, mirror := range mirrors {
 		s.limit.Wait()
@@ -302,7 +334,7 @@ func (s *Source) probeAPI(ctx context.Context, mirror string) (bool, string) {
 	u := strings.TrimRight(mirror, "/") + "/eapi/book/search"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader("message=test&limit=1"))
 	if err != nil {
-		return false, err.Error()
+		return false, sources.StripURL(err).Error()
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
@@ -345,9 +377,8 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	if link, name, ok := s.cachedLink(remoteKey); ok {
 		return link, name, nil
 	}
-	base := s.apiBase()
 	var link, name string
-	err := s.withSession(ctx, base, func() (err error) {
+	err := s.onAPI(ctx, func(base string) (err error) {
 		link, name, err = s.requestLink(ctx, base, id, hash)
 		return err
 	})
@@ -368,12 +399,12 @@ func (s *Source) requestLink(ctx context.Context, base, id, hash string) (string
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
 	resp, err := s.apiClient.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", noReply(err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", "", err
+		return "", "", noReply(err)
 	}
 	if err := apiError(resp.StatusCode, body); err != nil {
 		return "", "", fmt.Errorf("zlib file info: %w", err)
@@ -485,20 +516,17 @@ func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, str
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return finalURL, id + ".epub", nil
 		}
-		slog.Warn("zlib mirror did not resolve the download", "mirror", mirror, "key", remoteKey, "status", resp.StatusCode)
+		slog.Warn("zlib mirror did not resolve the download", "mirror", sources.MirrorName(mirror), "key", remoteKey, "status", resp.StatusCode)
 	}
 	return "", "", fmt.Errorf("zlib resolve failed for %s", remoteKey)
 }
 
-// apiBase is ZLIB_URL or else the first mirror not known to be down.
-func (s *Source) apiBase() string {
+// apiMirrors is ZLIB_URL, or else all mirrors, those known to be down last.
+func (s *Source) apiMirrors() []string {
 	if s.cfg.ZLibURL != "" {
-		return strings.TrimRight(s.cfg.ZLibURL, "/")
+		return []string{s.cfg.ZLibURL}
 	}
-	if mirrors := s.health.Ordered(s.Name(), s.cfg.ZLibMirrors); len(mirrors) > 0 {
-		return strings.TrimRight(mirrors[0], "/")
-	}
-	return ""
+	return s.health.Ordered(s.Name(), s.cfg.ZLibMirrors)
 }
 
 type loginResponse struct {
@@ -510,16 +538,34 @@ type loginResponse struct {
 }
 
 // login makes sure there is a session on base and returns its number, which
-// dropSession needs.
+// dropSession needs. Logins wait for each other per mirror only, so one that
+// hangs does not hold up the others.
 func (s *Source) login(ctx context.Context, base string) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n := s.sessions[base]; n != 0 {
+	busy := s.loginBusy[base]
+	if busy == nil {
+		busy = make(chan struct{}, 1)
+		s.loginBusy[base] = busy
+	}
+	s.mu.Unlock()
+	select {
+	case busy <- struct{}{}:
+		defer func() { <-busy }()
+	case <-ctx.Done():
+		return 0, fmt.Errorf("zlib login still running: %w", ctx.Err())
+	}
+
+	s.mu.Lock()
+	n := s.sessions[base]
+	s.mu.Unlock()
+	if n != 0 {
 		return n, nil
 	}
 	if err := s.requestLogin(ctx, base); err != nil {
 		return 0, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.logins++
 	s.sessions[base] = s.logins
 	s.saveSession(base)
@@ -543,16 +589,16 @@ func (s *Source) requestLogin(ctx context.Context, base string) error {
 
 	resp, err := s.apiClient.Do(req)
 	if err != nil {
-		return err
+		return noReply(err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return err
+		return noReply(err)
 	}
 	var lr loginResponse
 	if err := json.Unmarshal(body, &lr); err != nil {
-		return fmt.Errorf("zlib login did not answer in JSON (HTTP %d, browser check?): %w", resp.StatusCode, err)
+		return noReply(fmt.Errorf("zlib login did not answer in JSON (HTTP %d, browser check?): %w", resp.StatusCode, err))
 	}
 	if len(lr.Errors) > 0 {
 		return fmt.Errorf("zlib login: %s", strings.Join(lr.Errors, "; "))

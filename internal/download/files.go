@@ -46,8 +46,12 @@ type fileCache struct {
 	maxTotal  int64         // all files together; 0 is no limit
 	slots     chan struct{} // limits parallel transfers; nil is no limit
 
-	mu   sync.Mutex
-	jobs map[string]*fileJob
+	// mu also covers deleting files, so that none disappears between being
+	// found and being opened.
+	mu       sync.Mutex
+	jobs     map[string]*fileJob
+	waiting  map[string]int   // requests per file name; these files must stay
+	reserved map[string]int64 // announced sizes of running transfers, by path
 }
 
 type fileJob struct {
@@ -64,9 +68,9 @@ type upstream struct {
 	strictMD5 bool
 }
 
-// get returns the path of the complete file for key, starting a transfer if
-// needed and waiting for it at most wait.
-func (c *fileCache) get(ctx context.Context, key string, wait time.Duration, from upstream) (string, error) {
+// get opens the complete file for key, starting a transfer if needed and
+// waiting for it at most wait.
+func (c *fileCache) get(ctx context.Context, key string, wait time.Duration, from upstream) (*os.File, error) {
 	sum := sha256.Sum256([]byte(key))
 	name := hex.EncodeToString(sum[:])
 	path := filepath.Join(c.dir, name+doneSuffix)
@@ -74,11 +78,11 @@ func (c *fileCache) get(ctx context.Context, key string, wait time.Duration, fro
 	c.mu.Lock()
 	job := c.jobs[name]
 	if job == nil {
-		if _, err := os.Stat(path); err == nil {
+		if f, err := os.Open(path); err == nil {
 			now := time.Now()
 			_ = os.Chtimes(path, now, now) // keep files in use
 			c.mu.Unlock()
-			return path, nil
+			return f, nil
 		}
 		job = &fileJob{done: make(chan struct{})}
 		if c.jobs == nil {
@@ -87,17 +91,31 @@ func (c *fileCache) get(ctx context.Context, key string, wait time.Duration, fro
 		c.jobs[name] = job
 		go c.run(name, path, job, from)
 	}
+	if c.waiting == nil {
+		c.waiting = make(map[string]int)
+	}
+	c.waiting[name]++
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.waiting[name]--; c.waiting[name] == 0 {
+			delete(c.waiting, name)
+		}
+	}()
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-job.done:
-		return path, job.err
+		if job.err != nil {
+			return nil, job.err
+		}
+		return os.Open(path)
 	case <-timer.C:
-		return "", errStillFetching
+		return nil, errStillFetching
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
@@ -117,7 +135,7 @@ func (c *fileCache) run(name, path string, job *fileJob, from upstream) {
 		slog.Warn("file fetch failed", "file", name[:12], "duration", elapsed, "err", err)
 	} else {
 		slog.Info("file fetched", "file", name[:12], "bytes", size, "duration", elapsed)
-		c.makeRoom(0, path)
+		c.makeRoom(path)
 	}
 
 	// A failed job is forgotten, so the next request starts a new one.
@@ -176,13 +194,15 @@ func (c *fileCache) transfer(ctx context.Context, url, path string, from upstrea
 		return 0, err
 	}
 
-	c.makeRoom(max(resp.ContentLength, 0), path)
 	// A name of its own, in case two processes share the directory.
 	f, err := os.CreateTemp(c.dir, strings.TrimSuffix(filepath.Base(path), doneSuffix)+"-*"+partSuffix)
 	if err != nil {
 		return 0, err
 	}
 	part := f.Name()
+	c.reserve(part, resp.ContentLength)
+	defer c.reserve(part, 0)
+	c.makeRoom(path)
 	sum := md5.New()
 	size, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(body, c.maxBytes+1))
 	if cerr := f.Close(); err == nil {
@@ -238,12 +258,29 @@ func (c *fileCache) checkStorage() error {
 	return os.Remove(f.Name())
 }
 
-// makeRoom deletes the files unused for longest until need more bytes fit
-// under maxTotal. The file at keep stays, even if it is over the limit alone.
-func (c *fileCache) makeRoom(need int64, keep string) {
+// reserve notes how large the partial file at path will get; 0 ends that.
+func (c *fileCache) reserve(path string, size int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if size <= 0 {
+		delete(c.reserved, path)
+		return
+	}
+	if c.reserved == nil {
+		c.reserved = make(map[string]int64)
+	}
+	c.reserved[path] = size
+}
+
+// makeRoom deletes the files unused for longest until the rest, with running
+// transfers at their full size, is under maxTotal. The file at keep and those
+// a request waits for stay, even if that means going over the limit.
+func (c *fileCache) makeRoom(keep string) {
 	if c.maxTotal <= 0 {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return
@@ -254,7 +291,7 @@ func (c *fileCache) makeRoom(need int64, keep string) {
 		used time.Time
 	}
 	var files []file
-	total := need
+	var total int64
 	for _, e := range entries {
 		ext := filepath.Ext(e.Name())
 		if ext != doneSuffix && ext != partSuffix {
@@ -264,8 +301,9 @@ func (c *fileCache) makeRoom(need int64, keep string) {
 		if err != nil {
 			continue
 		}
-		total += info.Size()
-		if p := filepath.Join(c.dir, e.Name()); ext == doneSuffix && p != keep {
+		p := filepath.Join(c.dir, e.Name())
+		total += max(info.Size(), c.reserved[p])
+		if ext == doneSuffix && p != keep && c.waiting[strings.TrimSuffix(e.Name(), doneSuffix)] == 0 {
 			files = append(files, file{p, info.Size(), info.ModTime()})
 		}
 	}
@@ -289,6 +327,8 @@ func shortName(path string) string {
 // removeOld deletes files not used for the retention time, and partial files
 // older than any transfer can be (left by a process that was killed).
 func (c *fileCache) removeOld() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return

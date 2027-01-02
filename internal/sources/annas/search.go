@@ -28,6 +28,9 @@ type Source struct {
 
 // New builds the adapter. health may be nil.
 func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
+	if cfg.AnnasDomain != "" {
+		health.Register(model.SourceAnnas, []string{"https://" + cfg.AnnasDomain})
+	}
 	return &Source{
 		cfg:    cfg,
 		client: client,
@@ -92,9 +95,14 @@ func (s *Source) CheckMirrors(ctx context.Context) {
 		}
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
+	if ctx.Err() != nil {
+		return
+	}
 	switch {
+	case err != nil:
+		s.health.Report(s.Name(), mirror, false, err.Error())
 	case sources.IsChallengePage(resp.StatusCode, body):
 		s.health.Report(s.Name(), mirror, false, fmt.Sprintf("answers with a browser check (HTTP %d)", resp.StatusCode))
 	case resp.StatusCode != http.StatusOK:
@@ -171,7 +179,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		seenAds[adsURL] = true
 		keyed, err := s.resolveLibgenAds(ctx, adsURL)
 		if err != nil {
-			slog.Warn("annas: libgen mirror did not resolve the download", "md5", md5, "err", err)
+			slog.Warn("annas: libgen mirror did not resolve the download", "md5", md5, "err", sources.StripURL(err))
 			continue
 		}
 		return keyed, md5 + ".epub", nil

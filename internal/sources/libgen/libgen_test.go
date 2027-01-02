@@ -1,7 +1,10 @@
 package libgen
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -135,6 +138,23 @@ func TestSearchSkipsMirrorKnownDownAndCheckRevivesIt(t *testing.T) {
 	}
 	if health.IsDown(model.SourceLibgen, a.URL) {
 		t.Fatal("mirror not revived by the check")
+	}
+}
+
+func TestLogsHideMirrorCredentials(t *testing.T) {
+	var log bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(prev)
+	url := serve(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("<title>other</title>")) })
+	for _, mirror := range []string{strings.Replace(url, "//", "//bob:hunter2@", 1), "http://bob:hunter2@127.0.0.1:1"} {
+		cfg := config.Config{LibgenMirrors: []string{mirror}, LibgenDLMirrors: []string{mirror}, SearchTimeout: 5 * time.Second}
+		src := New(cfg, sources.NewHTTPClient(cfg), sources.NewHealth())
+		_, err1 := src.Search(context.Background(), sources.Query{Text: "x"})
+		_, _, err2 := src.Resolve(context.Background(), "abc")
+		if all := fmt.Sprint(log.String(), err1, err2); err2 == nil || strings.Contains(all, "bob") || strings.Contains(all, "hunter2") {
+			t.Fatalf("credentials shown: %s", all)
+		}
 	}
 }
 

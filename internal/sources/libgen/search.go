@@ -28,6 +28,7 @@ type Source struct {
 
 // New builds the adapter. health may be nil.
 func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
+	health.Register(model.SourceLibgen, cfg.LibgenMirrors)
 	return &Source{
 		cfg:    cfg,
 		client: client,
@@ -107,7 +108,7 @@ func (s *Source) searchMirror(ctx context.Context, mirror, text string) (items [
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil || resp.StatusCode >= 400 {
-			slog.Warn("libgen mirror skipped", "mirror", mirror, "page", page, "status", resp.StatusCode, "err", err)
+			slog.Warn("libgen mirror skipped", "mirror", sources.MirrorName(mirror), "page", page, "status", resp.StatusCode, "err", err)
 			problem = fmt.Sprintf("HTTP %d", resp.StatusCode)
 			continue
 		}
@@ -116,12 +117,12 @@ func (s *Source) searchMirror(ctx context.Context, mirror, text string) (items [
 		}
 		if IsSearchPage(string(body)) {
 			ok = true
-			slog.Info("libgen page had no result rows", "mirror", mirror, "page", page, "bytes", len(body))
+			slog.Info("libgen page had no result rows", "mirror", sources.MirrorName(mirror), "page", page, "bytes", len(body))
 			continue
 		}
 		problem = fmt.Sprintf("%s is not a LibGen search page (title %q)", page, sources.PageTitle(body))
 		slog.Warn("libgen mirror did not answer with a search page",
-			"mirror", mirror,
+			"mirror", sources.MirrorName(mirror),
 			"page", page,
 			"status", resp.StatusCode,
 			"bytes", len(body),
@@ -173,7 +174,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		keyed, err := ExtractKeyedGetURL(string(body), adsURL)
 		if err != nil {
 			slog.Warn("libgen ads page had no download link",
-				"mirror", mirror,
+				"mirror", sources.MirrorName(mirror),
 				"md5", md5,
 				"bytes", len(body),
 				"page_title", sources.PageTitle(body),
@@ -185,7 +186,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		return keyed, md5 + ".bin", nil
 	}
 	if lastErr != nil {
-		return "", "", fmt.Errorf("libgen resolve failed for %s: %w", md5, lastErr)
+		return "", "", fmt.Errorf("libgen resolve failed for %s: %w", md5, sources.StripURL(lastErr))
 	}
 	return "", "", fmt.Errorf("libgen resolve failed for %s", md5)
 }

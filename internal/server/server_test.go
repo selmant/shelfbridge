@@ -106,6 +106,8 @@ func TestReadyShowsMirrorState(t *testing.T) {
 	}
 
 	health := sources.NewHealth()
+	health.Register(model.SourceLibgen, []string{"https://a", "https://b"})
+	health.Report(model.SourceLibgen, "https://b", false, "HTTP 500")
 	health.Report(model.SourceLibgen, "https://a", false, "HTTP 500")
 	code, body := getReady(t, health)
 	if code != http.StatusServiceUnavailable || !strings.Contains(body, "libgen https://a down: HTTP 500") {

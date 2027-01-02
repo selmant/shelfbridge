@@ -124,14 +124,10 @@ func (h *Handler) ServeFile(w http.ResponseWriter, r *http.Request, id string) {
 		http.NotFound(w, r)
 		return
 	}
-	path, err := h.fetch(r, grab)
+	f, err := h.fetch(r, grab)
 	if errors.Is(err, errStillFetching) {
 		retryLater(w, err)
 		return
-	}
-	var f *os.File
-	if err == nil {
-		f, err = os.Open(path)
 	}
 	if err != nil {
 		slog.Warn("webseed file failed", "id", id, "source", grab.Source, "title", grab.Title, "err", err)
@@ -149,9 +145,9 @@ func retryLater(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), http.StatusServiceUnavailable)
 }
 
-// fetch returns the path of the grab's file on disk. The key is the book, not
+// fetch opens the grab's file on disk. The key is the book, not
 // the download id: every search hands out new ids.
-func (h *Handler) fetch(r *http.Request, grab PendingGrab) (string, error) {
+func (h *Handler) fetch(r *http.Request, grab PendingGrab) (*os.File, error) {
 	key := strings.Join([]string{string(grab.Source), grab.RemoteKey, grab.DirectURL}, "\n")
 	return h.files.get(r.Context(), key, h.cfg.DownloadWait, upstream{
 		resolve: func(ctx context.Context) (string, error) { return h.resolveDirectURL(ctx, grab) },
@@ -169,11 +165,12 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 		name = grab.RemoteKey + ".bin"
 	}
 	webseed := h.webseedURL(r, id, name)
-	path, err := h.fetch(r, grab)
+	f, err := h.fetch(r, grab)
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}

@@ -26,12 +26,34 @@ type MirrorState struct {
 // periodic checks and by every real search. A nil *Health is valid and
 // tracks nothing.
 type Health struct {
-	mu     sync.Mutex
-	states map[string]MirrorState
+	mu      sync.Mutex
+	states  map[string]MirrorState
+	mirrors map[model.SourceName][]string
 }
 
 func NewHealth() *Health {
-	return &Health{states: make(map[string]MirrorState)}
+	return &Health{states: make(map[string]MirrorState), mirrors: make(map[model.SourceName][]string)}
+}
+
+// Register tells which mirrors a source has, so that AnyUsable knows about
+// those nothing was reported for yet.
+func (h *Health) Register(source model.SourceName, mirrors []string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.mirrors[source] = mirrors
+}
+
+// MirrorName is a configured mirror URL as it may be shown: without the
+// credentials it can contain.
+func MirrorName(mirror string) string {
+	u, err := url.Parse(mirror)
+	if err != nil {
+		return "(invalid mirror URL)"
+	}
+	return RedactURL(u)
 }
 
 // StripURL removes the request URL that http.Client puts into its errors: it
@@ -51,11 +73,7 @@ func (h *Health) Report(source model.SourceName, mirror string, ok bool, reason 
 		return
 	}
 	key := string(source) + "|" + mirror
-	// The state is public (/ready, /metrics): never show credentials that
-	// are part of a configured mirror URL.
-	if u, err := url.Parse(mirror); err == nil {
-		mirror = RedactURL(u)
-	}
+	mirror = MirrorName(mirror) // the state is public: /ready, /metrics
 	h.mu.Lock()
 	prev, known := h.states[key]
 	h.states[key] = MirrorState{Source: source, Mirror: mirror, OK: ok, Reason: reason, CheckedAt: time.Now()}
@@ -138,19 +156,26 @@ func (h *Health) Snapshot() []MirrorState {
 	return out
 }
 
-// AnyUsable is false only when every given source has known mirrors and all
-// of them are down. A source nothing is known about counts as usable.
+// AnyUsable is false only when every mirror of every given source is known to
+// be down.
 func (h *Health) AnyUsable(enabled []model.SourceName) bool {
-	up := make(map[model.SourceName]bool)
-	for _, st := range h.Snapshot() {
-		up[st.Source] = up[st.Source] || st.OK
+	if h == nil || len(enabled) == 0 {
+		return true
 	}
 	for _, source := range enabled {
-		if ok, known := up[source]; ok || !known {
+		h.mu.Lock()
+		mirrors := h.mirrors[source]
+		h.mu.Unlock()
+		if len(mirrors) == 0 {
 			return true
 		}
+		for _, m := range mirrors {
+			if !h.IsDown(source, m) {
+				return true
+			}
+		}
 	}
-	return len(enabled) == 0
+	return false
 }
 
 // MirrorChecker is implemented by sources that can probe their mirrors. Each

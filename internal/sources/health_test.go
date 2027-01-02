@@ -3,6 +3,7 @@ package sources
 import (
 	"context"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,12 @@ func TestHealthOrdersDownMirrorsLast(t *testing.T) {
 func TestAnyUsable(t *testing.T) {
 	h := NewHealth()
 	both := []model.SourceName{model.SourceLibgen, model.SourceAnnas}
+	h.Register(model.SourceLibgen, []string{"https://a", "https://c"})
+	h.Report(model.SourceLibgen, "https://a", false, "down")
+	if !h.AnyUsable(both[:1]) {
+		t.Fatal("a mirror nothing is known about must count as usable")
+	}
+	h.Register(model.SourceLibgen, []string{"https://a"})
 	h.Report(model.SourceLibgen, "https://a", false, "down")
 	if h.AnyUsable(both[:1]) {
 		t.Fatal("the only source has no mirror that is up")
@@ -42,6 +49,7 @@ func TestAnyUsable(t *testing.T) {
 	if !h.AnyUsable(both) {
 		t.Fatal("a source nothing is known about must count as usable")
 	}
+	h.Register(model.SourceAnnas, []string{"https://b"})
 	h.Report(model.SourceAnnas, "https://b", false, "down")
 	if h.AnyUsable(both) {
 		t.Fatal("every source is down")
@@ -53,6 +61,9 @@ func TestHealthHidesCredentials(t *testing.T) {
 	h.Report(model.SourceLibgen, "https://bob:hunter2@a", false, "down")
 	if got := h.Snapshot()[0].Mirror; got != "https://a" {
 		t.Fatalf("mirror shown as %q", got)
+	}
+	if got := MirrorName("https://bob:hunter^2@a"); strings.Contains(got, "hunter") {
+		t.Fatalf("unparsable mirror shown as %q", got)
 	}
 	if !h.IsDown(model.SourceLibgen, "https://bob:hunter2@a") {
 		t.Fatal("state not found under the configured URL")

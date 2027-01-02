@@ -90,6 +90,7 @@ func TestAPIError(t *testing.T) {
 		{401, `<html>`, true, true},
 		{403, `{"error":"Access denied"}`, true, true},
 		{503, `<html>`, true, false},
+		{400, `<html>`, true, false},
 	} {
 		err := apiError(c.status, []byte(c.body))
 		if (err != nil) != c.fails || errors.Is(err, errSessionRefused) != c.refuse {
@@ -123,5 +124,28 @@ func TestDropSessionKeepsNewerLogin(t *testing.T) {
 	login()
 	if n := logins.Load(); n != 2 {
 		t.Fatalf("logins = %d, want 2", n)
+	}
+}
+
+// A request the API always refuses must cost one login each, not two.
+func TestRefusedRequestKeepsNewSession(t *testing.T) {
+	var logins atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rpc.php" {
+			logins.Add(1)
+			_, _ = w.Write([]byte(`{"response":{"user_id":1}}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	src := newAPISource(srv.URL)
+	for range 5 {
+		if _, _, err := src.Resolve(context.Background(), "1:a"); !errors.Is(err, errSessionRefused) {
+			t.Fatal(err)
+		}
+	}
+	if n := logins.Load(); n != 6 {
+		t.Fatalf("logins = %d, want 6", n)
 	}
 }
