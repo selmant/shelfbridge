@@ -23,12 +23,18 @@ type Source struct {
 	cfg    config.Config
 	client *sources.HTTPClient
 	limit  *sources.RateLimiter
+	health *sources.Health
 }
 
-func New(cfg config.Config, client *sources.HTTPClient) *Source {
+// New builds the adapter. health may be nil.
+func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
+	if cfg.AnnasDomain != "" {
+		health.Register(model.SourceAnnas, []string{"https://" + cfg.AnnasDomain})
+	}
 	return &Source{
 		cfg:    cfg,
 		client: client,
+		health: health,
 		limit:  sources.NewRateLimiter(500 * time.Millisecond),
 	}
 }
@@ -47,17 +53,63 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 	s.limit.Wait()
 	seen := make(map[string]bool)
 	var out []model.Release
+	answered, problem := false, ""
 
 	searches := []string{"epub", ""}
 	for _, ext := range searches {
+		start := time.Now()
 		items, err := s.doSearch(ctx, text, ext, seen)
+		if err == nil {
+			answered = true
+		} else if sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
+			problem = sources.StripURL(err).Error()
+		}
 		if err != nil {
-			slog.Warn("annas search failed", "domain", s.cfg.AnnasDomain, "ext", ext, "err", err)
+			slog.Warn("annas search failed", "mirror", sources.MirrorName(s.mirror()), "ext", ext, "err", sources.StripURL(err))
 			continue
 		}
 		out = append(out, items...)
 	}
+	if answered {
+		s.health.Report(s.Name(), s.mirror(), true, "")
+	} else if problem != "" {
+		s.health.Report(s.Name(), s.mirror(), false, problem)
+	}
 	return out, nil
+}
+
+func (s *Source) mirror() string { return "https://" + s.cfg.AnnasDomain }
+
+// CheckMirrors records whether the configured domain serves its search page.
+func (s *Source) CheckMirrors(ctx context.Context) {
+	if s.cfg.AnnasDomain == "" {
+		return
+	}
+	s.limit.Wait()
+	mirror := s.mirror()
+	// The client's own timeout (SEARCH_TIMEOUT) limits the probe.
+	resp, err := s.client.Get(ctx, mirror+"/search?q=test")
+	if err != nil {
+		if ctx.Err() == nil {
+			s.health.Report(s.Name(), mirror, false, sources.StripURL(err).Error())
+		}
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	if ctx.Err() != nil {
+		return
+	}
+	switch {
+	case err != nil:
+		s.health.Report(s.Name(), mirror, false, err.Error())
+	case sources.IsChallengePage(resp.StatusCode, body):
+		s.health.Report(s.Name(), mirror, false, fmt.Sprintf("answers with a browser check (HTTP %d)", resp.StatusCode))
+	case resp.StatusCode != http.StatusOK:
+		s.health.Report(s.Name(), mirror, false, fmt.Sprintf("HTTP %d", resp.StatusCode))
+	default:
+		s.health.Report(s.Name(), mirror, true, "")
+	}
 }
 
 func (s *Source) doSearch(ctx context.Context, query, ext string, seen map[string]bool) ([]model.Release, error) {
@@ -88,7 +140,7 @@ func (s *Source) doSearch(ctx context.Context, query, ext string, seen map[strin
 	items := ParseSearchHTML(string(body), s.cfg.AnnasDomain, seen)
 	if len(items) == 0 {
 		slog.Info("annas page had no new result rows",
-			"domain", s.cfg.AnnasDomain,
+			"mirror", sources.MirrorName(s.mirror()),
 			"ext", ext,
 			"bytes", len(body),
 			"page_title", sources.PageTitle(body),
@@ -102,7 +154,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 	pageURL := fmt.Sprintf("https://%s/md5/%s", s.cfg.AnnasDomain, md5)
 	resp, err := s.client.Get(ctx, pageURL)
 	if err != nil {
-		return "", "", err
+		return "", "", sources.StripURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -127,7 +179,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		seenAds[adsURL] = true
 		keyed, err := s.resolveLibgenAds(ctx, adsURL)
 		if err != nil {
-			slog.Warn("annas: libgen mirror did not resolve the download", "md5", md5, "err", err)
+			slog.Warn("annas: libgen mirror did not resolve the download", "md5", md5, "err", sources.StripURL(err))
 			continue
 		}
 		return keyed, md5 + ".epub", nil
@@ -234,6 +286,7 @@ func parseSizeFromMeta(meta string) string {
 }
 
 func parseFormatLang(meta string) (format, lang string) {
+	var langs []string
 	parts := strings.Split(meta, "·")
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
@@ -247,12 +300,19 @@ func parseFormatLang(meta string) (format, lang string) {
 			format = "mobi"
 		case strings.Contains(lower, "azw3"):
 			format = "azw3"
-		case strings.HasPrefix(lower, "english") || strings.Contains(p, "[en]"):
-			lang = "en"
+		case langCodeRe.MatchString(lower):
+			for _, m := range langCodeRe.FindAllStringSubmatch(lower, -1) {
+				langs = append(langs, m[1])
+			}
+		case strings.HasPrefix(lower, "english"):
+			langs = append(langs, "en")
 		}
 	}
-	return format, lang
+	return format, strings.Join(langs, "/")
 }
+
+// langCodeRe finds the codes in "English [en]" or "Chinese [zh-Hant]".
+var langCodeRe = regexp.MustCompile(`\[([a-z]{2,3})(?:[-_][a-z0-9]+)*\]`)
 
 func splitAuthorTitle(title string) (author, clean string) {
 	if idx := strings.Index(title, " - "); idx > 0 {

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/selmant/shelfbridge/internal/model"
 )
 
 type Config struct {
@@ -17,6 +19,10 @@ type Config struct {
 	PublicBaseURL    string
 	SearchTimeout    time.Duration
 	DownloadTTL      time.Duration
+	DownloadTimeout  time.Duration
+	DownloadWait     time.Duration
+	DataDir          string
+	CacheMaxBytes    int64
 	HTTPUserAgent    string
 	HTTPProxy        string
 	MaxResults       int
@@ -38,6 +44,11 @@ type Config struct {
 	LogLevel         slog.Level
 	LogFile          string
 	LogFileMaxBytes  int64
+
+	MirrorCheckInterval  time.Duration
+	Languages            []string
+	LanguagesKeepUnknown bool
+	ExcludeAudiobooks    bool
 }
 
 func Load() (Config, error) {
@@ -48,6 +59,10 @@ func Load() (Config, error) {
 		PublicBaseURL:    strings.TrimRight(envOr("PUBLIC_BASE_URL", "http://127.0.0.1:8787"), "/"),
 		SearchTimeout:    envDuration("SEARCH_TIMEOUT", 15*time.Second),
 		DownloadTTL:      envDuration("DOWNLOAD_TTL", time.Hour),
+		DownloadTimeout:  envDuration("DOWNLOAD_TIMEOUT", 30*time.Minute),
+		DownloadWait:     envDuration("DOWNLOAD_WAIT", 45*time.Second),
+		DataDir:          strings.TrimSpace(os.Getenv("DATA_DIR")),
+		CacheMaxBytes:    int64(envInt("CACHE_MAX_BYTES", 2_000_000_000)),
 		HTTPUserAgent:    envOr("HTTP_USER_AGENT", "shelfbridge/0.1"),
 		HTTPProxy:        strings.TrimSpace(os.Getenv("HTTP_PROXY")),
 		MaxResults:       envInt("MAX_RESULTS", 100),
@@ -68,10 +83,18 @@ func Load() (Config, error) {
 		ZLibCookie:       strings.TrimSpace(os.Getenv("ZLIB_COOKIE")),
 		LogFile:          strings.TrimSpace(os.Getenv("LOG_FILE")),
 		LogFileMaxBytes:  int64(envInt("LOG_FILE_MAX_BYTES", 10485760)),
+
+		MirrorCheckInterval:  envDuration("MIRROR_CHECK_INTERVAL", 15*time.Minute),
+		Languages:            model.LanguageCodes(os.Getenv("LANGUAGES")),
+		LanguagesKeepUnknown: envBool("LANGUAGES_KEEP_UNKNOWN", true),
+		ExcludeAudiobooks:    envBool("EXCLUDE_AUDIOBOOKS", false),
 	}
 
 	if err := cfg.LogLevel.UnmarshalText([]byte(envOr("LOG_LEVEL", "info"))); err != nil {
 		return Config{}, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error")
+	}
+	if cfg.MirrorCheckInterval < 0 {
+		return Config{}, fmt.Errorf("MIRROR_CHECK_INTERVAL must not be negative (0 disables the checks)")
 	}
 	if cfg.LogFileMaxBytes < 0 {
 		return Config{}, fmt.Errorf("LOG_FILE_MAX_BYTES must not be negative")
@@ -89,11 +112,30 @@ func Load() (Config, error) {
 	if cfg.DownloadTTL <= 0 {
 		return Config{}, fmt.Errorf("DOWNLOAD_TTL must be positive")
 	}
+	if cfg.DownloadTimeout <= 0 {
+		return Config{}, fmt.Errorf("DOWNLOAD_TIMEOUT must be positive")
+	}
+	if cfg.DownloadWait <= 0 {
+		return Config{}, fmt.Errorf("DOWNLOAD_WAIT must be positive")
+	}
+	if cfg.CacheMaxBytes < 0 {
+		return Config{}, fmt.Errorf("CACHE_MAX_BYTES must not be negative (0 means no limit)")
+	}
 	if cfg.MaxResults <= 0 {
 		return Config{}, fmt.Errorf("MAX_RESULTS must be positive")
 	}
 	if cfg.MaxWebseedBytes <= 0 {
 		return Config{}, fmt.Errorf("MAX_WEBSEED_BYTES must be positive")
+	}
+	for name, mirrors := range map[string][]string{
+		"LIBGEN_MIRRORS": cfg.LibgenMirrors, "LIBGEN_DL_MIRRORS": cfg.LibgenDLMirrors,
+		"ANNAS_MIRRORS": cfg.AnnasMirrors, "ZLIB_MIRRORS": cfg.ZLibMirrors, "ZLIB_URL": {cfg.ZLibURL},
+	} {
+		for _, m := range mirrors {
+			if _, err := url.Parse(m); err != nil { // err would show a password in the URL
+				return Config{}, fmt.Errorf("%s contains an invalid URL (special characters in a password must be percent-encoded)", name)
+			}
+		}
 	}
 	if err := validateHTTPURL("PUBLIC_BASE_URL", cfg.PublicBaseURL); err != nil {
 		return Config{}, err
@@ -102,9 +144,6 @@ func Load() (Config, error) {
 		if u, err := url.Parse(cfg.AnnasMirrors[0]); err == nil && u.Host != "" {
 			cfg.AnnasDomain = u.Host
 		}
-	}
-	if cfg.ZLibURL == "" && len(cfg.ZLibMirrors) > 0 {
-		cfg.ZLibURL = cfg.ZLibMirrors[0]
 	}
 	if cfg.IndexerName == "" {
 		cfg.IndexerName = defaultIndexerName(cfg)
@@ -134,6 +173,21 @@ func defaultIndexerName(cfg Config) string {
 	default:
 		return "shelfbridge"
 	}
+}
+
+// EnabledSources lists the sources switched on in the configuration.
+func (c Config) EnabledSources() []model.SourceName {
+	var out []model.SourceName
+	if c.SourceLibgen {
+		out = append(out, model.SourceLibgen)
+	}
+	if c.SourceAnnas {
+		out = append(out, model.SourceAnnas)
+	}
+	if c.SourceZLib {
+		out = append(out, model.SourceZLib)
+	}
+	return out
 }
 
 func (c Config) Ready() bool {

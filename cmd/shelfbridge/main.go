@@ -25,6 +25,9 @@ import (
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
+	// A log reader that goes away must not take the service with it.
+	signal.Ignore(syscall.SIGPIPE)
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config load failed", "err", err)
@@ -38,11 +41,26 @@ func main() {
 	defer closeLog()
 
 	httpClient := sources.NewHTTPClient(cfg)
-	registry := buildRegistry(cfg, httpClient)
+	health := sources.NewHealth()
+	registry := buildRegistry(cfg, httpClient, health)
 	store := download.NewStore(cfg.DownloadTTL)
 	engine := search.NewEngine(cfg, store, registry)
 	dlHandler := download.NewHandler(cfg, store, registry, httpClient.Client())
-	srv := server.New(cfg, engine, dlHandler)
+	srv := server.New(cfg, engine, dlHandler, health)
+
+	checkCtx, stopChecks := context.WithCancel(context.Background())
+	defer stopChecks()
+	go sources.RunHealthChecks(checkCtx, registry, health, cfg.MirrorCheckInterval)
+	go dlHandler.RunCleanup(checkCtx)
+
+	if err := dlHandler.CheckStorage(); err != nil {
+		slog.Error("cannot store files, so downloads will fail: set DATA_DIR to a writable directory", "err", err)
+	}
+	for _, lang := range cfg.Languages {
+		if !model.KnownLanguage(lang) {
+			slog.Warn("LANGUAGES entry not recognised, it only matches results that spell it the same way", "entry", lang)
+		}
+	}
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -60,6 +78,9 @@ func main() {
 			"webseed_mode", cfg.WebseedMode,
 			"log_level", cfg.LogLevel.String(),
 			"log_file", cfg.LogFile,
+			"languages", cfg.Languages,
+			"exclude_audiobooks", cfg.ExcludeAudiobooks,
+			"mirror_check_interval", cfg.MirrorCheckInterval.String(),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("server failed", "err", err)
@@ -87,22 +108,22 @@ func sourceNames(registry sources.Registry) []string {
 	return names
 }
 
-func buildRegistry(cfg config.Config, client *sources.HTTPClient) sources.Registry {
+func buildRegistry(cfg config.Config, client *sources.HTTPClient, health *sources.Health) sources.Registry {
 	var searchers []sources.Searcher
 	resolvers := make(map[model.SourceName]sources.Resolver)
 
 	if cfg.SourceLibgen {
-		src := libgen.New(cfg, client)
+		src := libgen.New(cfg, client, health)
 		searchers = append(searchers, src)
 		resolvers[src.Name()] = src
 	}
 	if cfg.SourceAnnas {
-		src := annas.New(cfg, client)
+		src := annas.New(cfg, client, health)
 		searchers = append(searchers, src)
 		resolvers[src.Name()] = src
 	}
 	if cfg.SourceZLib {
-		src := zlib.New(cfg, client)
+		src := zlib.New(cfg, client, health)
 		searchers = append(searchers, src)
 		resolvers[src.Name()] = src
 	}

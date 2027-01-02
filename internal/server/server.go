@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/selmant/shelfbridge/internal/config"
 	"github.com/selmant/shelfbridge/internal/download"
 	"github.com/selmant/shelfbridge/internal/search"
+	"github.com/selmant/shelfbridge/internal/sources"
 	"github.com/selmant/shelfbridge/internal/torznab"
 )
 
@@ -18,13 +20,16 @@ type Server struct {
 	cfg     config.Config
 	torznab *torznab.Handler
 	dl      *download.Handler
+	health  *sources.Health
 }
 
-func New(cfg config.Config, engine *search.Engine, dl *download.Handler) *Server {
+// New builds the HTTP server. health may be nil.
+func New(cfg config.Config, engine *search.Engine, dl *download.Handler, health *sources.Health) *Server {
 	return &Server{
 		cfg:     cfg,
 		torznab: torznab.NewHandler(cfg, engine),
 		dl:      dl,
+		health:  health,
 	}
 }
 
@@ -41,19 +46,32 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ready"))
+		// "ready" stays the first word; one line per known mirror follows.
+		status, body := http.StatusOK, "ready"
+		if !s.health.AnyUsable(s.cfg.EnabledSources()) {
+			status, body = http.StatusServiceUnavailable, "not ready: no mirror is usable"
+		}
+		for _, st := range s.health.Snapshot() {
+			state := "up"
+			if !st.OK {
+				state = "down: " + st.Reason
+			}
+			body += fmt.Sprintf("\n%s %s %s (checked %s)", st.Source, st.Mirror, state, st.CheckedAt.UTC().Format(time.RFC3339))
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
 	})
 	mux.Handle("/metrics", withSecurityHeaders(promhttp.Handler()))
 	mux.Handle("/torznab/api", s.torznab)
 	mux.HandleFunc("/download/", s.handleDownload)
 	mux.HandleFunc("/file/", s.handleFile)
-	return withAccessLog(withSecurityHeaders(mux))
+	return withAccessLog(s.cfg.APIKey, withSecurityHeaders(mux))
 }
 
 // withAccessLog writes one record per request. The raw URL is never logged:
 // the query string and the webseed path both carry the API key.
-func withAccessLog(next http.Handler) http.Handler {
+func withAccessLog(apiKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -66,7 +84,7 @@ func withAccessLog(next http.Handler) http.Handler {
 		}
 		attrs := []any{
 			"method", r.Method,
-			"path", redactPath(r.URL.Path),
+			"path", redactPath(r.URL.Path, apiKey),
 			"status", rec.status,
 			"bytes", rec.bytes,
 			"duration", time.Since(start).Round(time.Millisecond),
@@ -103,8 +121,12 @@ func (s *statusRecorder) Write(p []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-// redactPath hides the API key in /file/{apikey}/{id}/{name}.
-func redactPath(p string) string {
+// redactPath hides the API key wherever it is in the path, and whatever is in
+// its place in /file/{apikey}/{id}/{name}: a wrong key may be a mistyped one.
+func redactPath(p, apiKey string) string {
+	if apiKey != "" {
+		p = strings.ReplaceAll(p, apiKey, "[redacted]")
+	}
 	rest, ok := strings.CutPrefix(p, "/file/")
 	if !ok {
 		return p

@@ -4,9 +4,6 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"io"
-	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -52,43 +49,6 @@ func BuildWebseedTorrent(name, webseedURL string, size int64, data []byte) ([]by
 		"created by": "shelfbridge",
 	}
 	return encodeDict(root)
-}
-
-func FetchFileData(client *http.Client, url string, maxBytes int64) ([]byte, int64, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, 0, fmt.Errorf("upstream status %d", resp.StatusCode)
-	}
-	if err := RejectHTMLResponse(resp.Header.Get("Content-Type"), nil); err != nil {
-		return nil, 0, err
-	}
-	size := resp.ContentLength
-	if size < 0 {
-		size = 0
-	}
-	if maxBytes > 0 && size > maxBytes {
-		return nil, size, fmt.Errorf("file exceeds max size")
-	}
-	limited := io.LimitReader(resp.Body, maxBytes)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := RejectHTMLResponse(resp.Header.Get("Content-Type"), data); err != nil {
-		return nil, 0, err
-	}
-	if size == 0 {
-		size = int64(len(data))
-	}
-	return data, size, nil
 }
 
 func encodeDict(v map[string]any) ([]byte, error) {
@@ -156,16 +116,6 @@ func sortStrings(keys []string) {
 			}
 		}
 	}
-}
-
-func SizeFromHeader(h http.Header) int64 {
-	if cl := strings.TrimSpace(h.Get("Content-Length")); cl != "" {
-		n, err := strconv.ParseInt(cl, 10, 64)
-		if err == nil && n >= 0 {
-			return n
-		}
-	}
-	return 0
 }
 
 func Int64ToBytes(n int64) []byte {

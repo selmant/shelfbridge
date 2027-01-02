@@ -81,7 +81,7 @@ func (b *loggedBody) Close() error {
 	return err
 }
 
-var secretParamRe = regexp.MustCompile(`(?i)key|token|secret|pass|auth|session`)
+var secretParamRe = regexp.MustCompile(`(?i)key|token|secret|pass|auth|session|sig|credential`)
 
 // RedactURL renders u for logs without credentials or secret-looking query
 // values (for example the one-time key of a LibGen download link).
@@ -102,6 +102,8 @@ func RedactURL(u *url.URL) string {
 	}
 	return c.String()
 }
+
+var challengeTitleRe = regexp.MustCompile(`(?i)checking your browser|verifying|just a moment|attention required|ddos`)
 
 var titleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 

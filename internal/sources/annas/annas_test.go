@@ -1,8 +1,15 @@
 package annas
 
 import (
+	"context"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/selmant/shelfbridge/internal/config"
+	"github.com/selmant/shelfbridge/internal/sources"
 )
 
 func TestParseSearchHTML(t *testing.T) {
@@ -40,5 +47,47 @@ func TestExtractLibgenAdsURLs(t *testing.T) {
 	got := extractLibgenAdsURLs(html)
 	if len(got) != 1 || !strings.Contains(got[0], "libgen.li/ads.php") {
 		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestParseFormatLang(t *testing.T) {
+	cases := map[string][2]string{
+		"English [en] · EPUB · 1.5MB · 2020":    {"epub", "en"},
+		"Italian [it] · EPUB · 1.5MB":           {"epub", "it"},
+		"German [de], English [en] · PDF · 2MB": {"pdf", "de/en"},
+		"Chinese [zh-Hant] · MOBI · 2MB":        {"mobi", "zh"},
+		"English · EPUB":                        {"epub", "en"},
+		"EPUB · 1.5MB":                          {"epub", ""},
+	}
+	for meta, want := range cases {
+		format, lang := parseFormatLang(meta)
+		if format != want[0] || lang != want[1] {
+			t.Errorf("parseFormatLang(%q) = %q, %q, want %v", meta, format, lang, want)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSearchUpdatesHealth(t *testing.T) {
+	status := http.StatusOK
+	cfg := config.Config{AnnasDomain: "annas.invalid", SearchTimeout: 5 * time.Second}
+	client := sources.NewHTTPClient(cfg)
+	client.Client().Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("<html></html>")), Request: r}, nil
+	})
+	health := sources.NewHealth()
+	src := New(cfg, client, health)
+	for _, step := range []struct {
+		status int
+		down   bool
+	}{{http.StatusBadGateway, true}, {http.StatusOK, false}} {
+		status = step.status
+		_, _ = src.Search(context.Background(), sources.Query{Text: "dune"})
+		if got := health.IsDown(src.Name(), "https://annas.invalid"); got != step.down {
+			t.Errorf("after HTTP %d: down = %v", step.status, got)
+		}
 	}
 }

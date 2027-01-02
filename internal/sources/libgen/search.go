@@ -23,12 +23,16 @@ type Source struct {
 	cfg    config.Config
 	client *sources.HTTPClient
 	limit  *sources.RateLimiter
+	health *sources.Health
 }
 
-func New(cfg config.Config, client *sources.HTTPClient) *Source {
+// New builds the adapter. health may be nil.
+func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) *Source {
+	health.Register(model.SourceLibgen, cfg.LibgenMirrors)
 	return &Source{
 		cfg:    cfg,
 		client: client,
+		health: health,
 		limit:  sources.NewRateLimiter(500 * time.Millisecond),
 	}
 }
@@ -42,58 +46,93 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 	}
 	s.limit.Wait()
 
-	paths := []string{
-		"/index.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
-		"/search.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
-	}
-
 	// A mirror that answers, but not with a LibGen search page, is a broken
 	// mirror (wrong site, block page), not an empty result.
 	sawSearchPage := false
 	lastProblem := ""
-	for _, mirror := range s.cfg.LibgenMirrors {
-		for _, pathFmt := range paths {
-			u := fmt.Sprintf("%s%s", strings.TrimRight(mirror, "/"), fmt.Sprintf(pathFmt, url.QueryEscape(text)))
-			resp, err := s.client.Get(ctx, u)
-			if err != nil {
-				lastProblem = fmt.Sprintf("%s: %v", mirror, err)
-				continue
-			}
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			page := strings.SplitN(pathFmt, "?", 2)[0]
-			if err != nil || resp.StatusCode >= 400 {
-				slog.Warn("libgen mirror skipped", "mirror", mirror, "page", page, "status", resp.StatusCode, "err", err)
-				lastProblem = fmt.Sprintf("%s: HTTP %d", mirror, resp.StatusCode)
-				continue
-			}
-			items := ParseSearchHTML(string(body), mirror)
-			if len(items) > 0 {
-				return items, nil
-			}
-			if IsSearchPage(string(body)) {
-				sawSearchPage = true
-				slog.Info("libgen page had no result rows",
-					"mirror", mirror,
-					"page", page,
-					"bytes", len(body),
-				)
-				continue
-			}
-			lastProblem = fmt.Sprintf("%s%s is not a LibGen search page (title %q)", mirror, page, sources.PageTitle(body))
-			slog.Warn("libgen mirror did not answer with a search page",
-				"mirror", mirror,
-				"page", page,
-				"status", resp.StatusCode,
-				"bytes", len(body),
-				"page_title", sources.PageTitle(body),
-			)
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.LibgenMirrors) {
+		if sawSearchPage && s.health.IsDown(s.Name(), mirror) {
+			continue // a working mirror has answered; no need for the last resort
+		}
+		start := time.Now()
+		items, ok, problem := s.searchMirror(ctx, mirror, text)
+		if sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
+			s.health.Report(s.Name(), mirror, ok, problem)
+		}
+		if len(items) > 0 {
+			return items, nil
+		}
+		if ok {
+			sawSearchPage = true
+		} else if problem != "" {
+			lastProblem = problem
 		}
 	}
 	if !sawSearchPage && lastProblem != "" {
 		return nil, fmt.Errorf("no libgen mirror returned a search page; check LIBGEN_MIRRORS (last: %s)", lastProblem)
 	}
 	return nil, nil
+}
+
+// CheckMirrors runs a small search against every configured mirror and
+// records which ones answer with a search page.
+func (s *Source) CheckMirrors(ctx context.Context) {
+	for _, mirror := range s.cfg.LibgenMirrors {
+		s.limit.Wait()
+		mctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
+		_, ok, problem := s.searchMirror(mctx, mirror, "test")
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		s.health.Report(s.Name(), mirror, ok, problem)
+	}
+}
+
+var searchPaths = []string{
+	"/index.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
+	"/search.php?req=%s&open=0&res=25&view=simple&phrase=1&column=def",
+}
+
+// searchMirror asks one mirror. ok is true when it answered with a LibGen
+// search page, with or without results; otherwise problem says what came.
+func (s *Source) searchMirror(ctx context.Context, mirror, text string) (items []model.Release, ok bool, problem string) {
+	for _, pathFmt := range searchPaths {
+		u := fmt.Sprintf("%s%s", strings.TrimRight(mirror, "/"), fmt.Sprintf(pathFmt, url.QueryEscape(text)))
+		page := strings.SplitN(pathFmt, "?", 2)[0]
+		resp, err := s.client.Get(ctx, u)
+		if err != nil {
+			problem = sources.StripURL(err).Error()
+			continue
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode >= 400 {
+			slog.Warn("libgen mirror skipped", "mirror", sources.MirrorName(mirror), "page", page, "status", resp.StatusCode, "err", err)
+			problem = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		if items := ParseSearchHTML(string(body), mirror); len(items) > 0 {
+			return items, true, ""
+		}
+		if IsSearchPage(string(body)) {
+			ok = true
+			slog.Info("libgen page had no result rows", "mirror", sources.MirrorName(mirror), "page", page, "bytes", len(body))
+			continue
+		}
+		problem = fmt.Sprintf("%s is not a LibGen search page (title %q)", page, sources.PageTitle(body))
+		slog.Warn("libgen mirror did not answer with a search page",
+			"mirror", sources.MirrorName(mirror),
+			"page", page,
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"page_title", sources.PageTitle(body),
+		)
+	}
+	if ok {
+		problem = ""
+	}
+	return nil, ok, problem
 }
 
 // IsSearchPage reports whether html is a LibGen search page (with or
@@ -110,7 +149,7 @@ var legacyTableRe = regexp.MustCompile(`(?i)<table[^>]+class=["']?c["' >]`)
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	md5 := strings.ToLower(strings.TrimSpace(remoteKey))
 	var lastErr error
-	for _, mirror := range s.cfg.LibgenDLMirrors {
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.LibgenDLMirrors) {
 		adsURL := fmt.Sprintf("%s/ads.php?md5=%s", strings.TrimRight(mirror, "/"), md5)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, adsURL, nil)
 		if err != nil {
@@ -135,7 +174,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		keyed, err := ExtractKeyedGetURL(string(body), adsURL)
 		if err != nil {
 			slog.Warn("libgen ads page had no download link",
-				"mirror", mirror,
+				"mirror", sources.MirrorName(mirror),
 				"md5", md5,
 				"bytes", len(body),
 				"page_title", sources.PageTitle(body),
@@ -147,7 +186,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 		return keyed, md5 + ".bin", nil
 	}
 	if lastErr != nil {
-		return "", "", fmt.Errorf("libgen resolve failed for %s: %w", md5, lastErr)
+		return "", "", fmt.Errorf("libgen resolve failed for %s: %w", md5, sources.StripURL(lastErr))
 	}
 	return "", "", fmt.Errorf("libgen resolve failed for %s", md5)
 }

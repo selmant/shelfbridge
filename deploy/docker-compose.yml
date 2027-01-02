@@ -9,6 +9,7 @@ services:
       API_KEY: ${API_KEY:?Set API_KEY before starting the stack}
       PUBLIC_BASE_URL: http://shelfbridge-libgen:8787
       WEBSEED_MODE: proxy
+      DATA_DIR: /var/lib/shelfbridge
       SOURCE_LIBGEN: "true"
       SOURCE_ANNAS: "false"
       SOURCE_ZLIB: "false"
@@ -16,6 +17,7 @@ services:
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
     read_only: true
+    volumes: [libgen-data:/var/lib/shelfbridge]
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -35,6 +37,7 @@ services:
       API_KEY: ${API_KEY:?Set API_KEY before starting the stack}
       PUBLIC_BASE_URL: http://shelfbridge-annas:8788
       WEBSEED_MODE: proxy
+      DATA_DIR: /var/lib/shelfbridge
       SOURCE_LIBGEN: "false"
       SOURCE_ANNAS: "true"
       SOURCE_ZLIB: "false"
@@ -43,6 +46,7 @@ services:
       LIBGEN_DL_MIRRORS: https://libgen.li,https://libgen.gl
     restart: unless-stopped
     read_only: true
+    volumes: [annas-data:/var/lib/shelfbridge]
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -51,3 +55,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+volumes:
+  libgen-data:
+  annas-data:

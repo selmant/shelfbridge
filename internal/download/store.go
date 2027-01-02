@@ -19,6 +19,7 @@ type PendingGrab struct {
 	Author    string
 	Format    string
 	SizeBytes int64
+	MD5       string
 	Magnet    string
 	Filename  string
 	DirectURL string
