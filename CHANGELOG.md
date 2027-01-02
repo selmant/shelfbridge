@@ -4,6 +4,9 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+- LibGen: a mirror that does not answer with a LibGen search page is reported as a source error instead of an empty result.
+- Z-Library: the HTML search keeps cookies (no more redirect loop on mirrors that set one), and a browser-check page is reported as a source error.
+
 - Request, search, per-source and download log lines, with the API key kept out of them.
 - Every upstream mirror request is logged (URL, status, content type, bytes, duration), and skipped mirrors and pages without results say why.
 - `LOG_LEVEL`, and `LOG_FILE` / `LOG_FILE_MAX_BYTES` to also write the log to a size-rotated file.
