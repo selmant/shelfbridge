@@ -124,11 +124,19 @@ func (s *Source) restoreSession() {
 }
 
 // dropSession forgets the refused session, unless another request has
-// already replaced it with a new login.
+// already replaced it with a new login. Its cookies go too: the saved ones come
+// back without their domain, so a new login would not replace them.
 func (s *Source) dropSession(base string, session int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions[base] == session {
 		delete(s.sessions, base)
+		if u, err := url.Parse(base); err == nil {
+			old := s.apiClient.Jar.Cookies(u)
+			for _, c := range old {
+				c.Path, c.MaxAge = "/", -1
+			}
+			s.apiClient.Jar.SetCookies(u, old)
+		}
 	}
 }

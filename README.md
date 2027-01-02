@@ -88,7 +88,7 @@ The service fails fast for missing or invalid required values. Do not commit `.e
 
 A torrent needs the hashes of the whole file, so a grab first fetches the book to `DATA_DIR/files`. The transfer runs in the background: if it takes longer than `DOWNLOAD_WAIT` the grab is answered `503` with `Retry-After`, and grabbing the same book again later joins the transfer or uses the finished file. The torrent client is served from that copy. Files not used for 24 hours (or `DOWNLOAD_TTL`, if longer) are deleted, and earlier if all files together exceed `CACHE_MAX_BYTES` (only files in use can take more). At most eight transfers run at once; more wait their turn. A file whose MD5 is not the one LibGen or Anna's Archive lists is refused and fetched again at the next grab.
 
-The service needs a writable directory for this. A read-only container needs a volume or tmpfs for `DATA_DIR` (or for `/tmp`, if `DATA_DIR` is unset), writable by uid `65532`; the included image and Compose file are set up that way. A log line at startup says if the directory cannot be used. Give each instance its own `DATA_DIR`.
+The service needs a writable directory for this. A read-only container needs a volume or tmpfs for `DATA_DIR` (or for `/tmp`, if `DATA_DIR` is unset), writable by uid `65532`; the included image and Compose file are set up that way. A log line at startup says if the directory cannot be used. Give each instance its own `DATA_DIR`. If the storage is smaller than about 2.5 GB, as a tmpfs often is, lower `CACHE_MAX_BYTES` and leave room for at least one more file of up to `MAX_WEBSEED_BYTES`; otherwise grabs fail once the storage is full.
 
 With `DATA_DIR` set, the Z-Library session is kept in `zlib-session.json` and reused after a restart until the API refuses it. Anyone who can read that file can use the account.
 
@@ -132,7 +132,7 @@ Source adapters should tolerate failed mirrors and reject HTML/ad-interstitial r
 Tagged releases are built by GitHub Actions with GoReleaser. To install a released command-line binary with Go:
 
 ```bash
-go install github.com/selmant/shelfbridge/cmd/shelfbridge@v0.1.0
+go install github.com/selmant/shelfbridge/cmd/shelfbridge@v0.2.0
 ```
 
 Release archives and SHA-256 checksums are published on the [GitHub Releases page](https://github.com/selmant/shelfbridge/releases).

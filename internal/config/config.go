@@ -133,7 +133,7 @@ func Load() (Config, error) {
 	} {
 		for _, m := range mirrors {
 			if _, err := url.Parse(m); err != nil { // err would show a password in the URL
-				return Config{}, fmt.Errorf("%s contains an invalid URL (special characters in a password must be percent-encoded)", name)
+				return Config{}, fmt.Errorf("%s contains an invalid URL (separate mirrors with commas, and percent-encode special characters in a password)", name)
 			}
 		}
 	}

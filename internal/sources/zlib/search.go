@@ -577,11 +577,14 @@ func (s *Source) login(ctx context.Context, base string) (int, error) {
 	if failed.at.After(start) {
 		return 0, failed.err // while this one waited; no need to try again
 	}
+	asked := time.Now()
 	err := s.requestLogin(ctx, base)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) { // else it says nothing about the mirror
+		// A request that was cancelled or had little time left says nothing
+		// about the mirror; those waiting then try for themselves.
+		if sources.Conclusive(ctx, asked, s.cfg.SearchTimeout) {
 			s.loginFail[base] = failedLogin{time.Now(), err}
 		}
 		return 0, err
