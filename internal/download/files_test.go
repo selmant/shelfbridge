@@ -373,6 +373,13 @@ func TestEvictionNeverBreaksAGrab(t *testing.T) {
 			defer wg.Done()
 			for i := range 25 {
 				key := strconv.Itoa((worker + i) % 6)
+				if i%3 == 0 { // a request that gives up at once
+					_, err := read(c, context.Background(), key, 0, to(srv.URL))
+					if err != nil && !errors.Is(err, errStillFetching) {
+						t.Error(err)
+					}
+					continue
+				}
 				if data, err := read(c, context.Background(), key, 5*time.Second, to(srv.URL)); err != nil || len(data) != 1000 {
 					t.Errorf("%d bytes, err=%v", len(data), err)
 				}
@@ -380,9 +387,16 @@ func TestEvictionNeverBreaksAGrab(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	c.makeRoom("")
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		c.mu.Lock()
+		running := len(c.jobs)
+		c.mu.Unlock()
+		if running == 0 {
+			break
+		}
+	}
 	if got := dirNames(t, c.dir); got != ".book .book" {
-		t.Fatalf("left: %q", got)
+		t.Fatalf("over the limit with no file in use: %q", got)
 	}
 }
 

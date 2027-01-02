@@ -65,7 +65,7 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 			problem = sources.StripURL(err).Error()
 		}
 		if err != nil {
-			slog.Warn("annas search failed", "domain", s.cfg.AnnasDomain, "ext", ext, "err", err)
+			slog.Warn("annas search failed", "mirror", sources.MirrorName(s.mirror()), "ext", ext, "err", sources.StripURL(err))
 			continue
 		}
 		out = append(out, items...)
@@ -140,7 +140,7 @@ func (s *Source) doSearch(ctx context.Context, query, ext string, seen map[strin
 	items := ParseSearchHTML(string(body), s.cfg.AnnasDomain, seen)
 	if len(items) == 0 {
 		slog.Info("annas page had no new result rows",
-			"domain", s.cfg.AnnasDomain,
+			"mirror", sources.MirrorName(s.mirror()),
 			"ext", ext,
 			"bytes", len(body),
 			"page_title", sources.PageTitle(body),
@@ -154,7 +154,7 @@ func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string,
 	pageURL := fmt.Sprintf("https://%s/md5/%s", s.cfg.AnnasDomain, md5)
 	resp, err := s.client.Get(ctx, pageURL)
 	if err != nil {
-		return "", "", err
+		return "", "", sources.StripURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {

@@ -170,8 +170,12 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	info, err := f.Stat()
 	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, info.Size()) // io.ReadAll would need twice the memory
+	if _, err := io.ReadFull(f, data); err != nil {
 		return nil, err
 	}
 	if h.cfg.WebseedMode == "origin" {

@@ -114,3 +114,12 @@ func TestLoadMirrorCheckAndLanguages(t *testing.T) {
 		t.Fatal("expected error for a negative interval")
 	}
 }
+
+func TestLoadRejectsInvalidMirrorWithoutShowingIt(t *testing.T) {
+	t.Setenv("API_KEY", "k")
+	t.Setenv("ZLIB_MIRRORS", "https://bob:hunter^2@mirror.invalid")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "ZLIB_MIRRORS") || strings.Contains(err.Error(), "hunter") {
+		t.Fatalf("err = %v", err)
+	}
+}

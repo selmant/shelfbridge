@@ -127,6 +127,16 @@ func Load() (Config, error) {
 	if cfg.MaxWebseedBytes <= 0 {
 		return Config{}, fmt.Errorf("MAX_WEBSEED_BYTES must be positive")
 	}
+	for name, mirrors := range map[string][]string{
+		"LIBGEN_MIRRORS": cfg.LibgenMirrors, "LIBGEN_DL_MIRRORS": cfg.LibgenDLMirrors,
+		"ANNAS_MIRRORS": cfg.AnnasMirrors, "ZLIB_MIRRORS": cfg.ZLibMirrors, "ZLIB_URL": {cfg.ZLibURL},
+	} {
+		for _, m := range mirrors {
+			if _, err := url.Parse(m); err != nil { // err would show a password in the URL
+				return Config{}, fmt.Errorf("%s contains an invalid URL (special characters in a password must be percent-encoded)", name)
+			}
+		}
+	}
 	if err := validateHTTPURL("PUBLIC_BASE_URL", cfg.PublicBaseURL); err != nil {
 		return Config{}, err
 	}

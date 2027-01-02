@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,6 +258,11 @@ func TestAPIFailsOverToNextMirror(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`<title>Checking your browser</title>`))
 		},
+		"json error 503": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporarily unavailable"}`))
+		},
 		"parked page": func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`<html>for sale</html>`)) },
 		"cut off": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Length", "100")
@@ -282,6 +288,10 @@ func TestAPIFailsOverToNextMirror(t *testing.T) {
 			}
 			if !health.IsDown(src.Name(), first) {
 				t.Error("broken mirror not marked down")
+			}
+			src.CheckMirrors(context.Background())
+			if !health.IsDown(src.Name(), first) {
+				t.Error("the probe does not agree with the search")
 			}
 			health.Report(src.Name(), cfg.ZLibMirrors[1], false, "stale") // both down: all are tried
 			if items, err := src.Search(context.Background(), sources.Query{Text: "dune"}); err != nil || len(items) != 2 {
@@ -321,5 +331,36 @@ func TestHangingLoginDoesNotBlockOtherMirror(t *testing.T) {
 	defer done2()
 	if _, err := src.login(short, hang.URL); err == nil {
 		t.Fatal("waiting for a login must end with the request")
+	}
+}
+
+// Grabs that queue for the login of a hanging mirror must move on together.
+func TestWaitersShareAFailedLogin(t *testing.T) {
+	var calls, logins atomic.Int32
+	stop := make(chan struct{})
+	hang := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		logins.Add(1)
+		<-stop
+	}))
+	defer hang.Close()
+	defer close(stop)
+	cfg := config.Config{
+		ZLibMirrors: []string{hang.URL, fakeAPI(t, &calls).URL}, SearchTimeout: 500 * time.Millisecond,
+		ZLibEmail: "a@example.org", ZLibPassword: "x",
+	}
+	src := New(cfg, sources.NewHTTPClient(cfg), sources.NewHealth())
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := src.Resolve(context.Background(), "115763862:1d57a4"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := logins.Load(); n > 2 {
+		t.Fatalf("%d logins on the hanging mirror", n)
 	}
 }

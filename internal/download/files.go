@@ -98,9 +98,14 @@ func (c *fileCache) get(ctx context.Context, key string, wait time.Duration, fro
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.waiting[name]--; c.waiting[name] == 0 {
+		c.waiting[name]--
+		last := c.waiting[name] == 0
+		if last {
 			delete(c.waiting, name)
+		}
+		c.mu.Unlock()
+		if last {
+			c.makeRoom(path) // it could not delete this file until now
 		}
 	}()
 
@@ -303,7 +308,8 @@ func (c *fileCache) makeRoom(keep string) {
 		}
 		p := filepath.Join(c.dir, e.Name())
 		total += max(info.Size(), c.reserved[p])
-		if ext == doneSuffix && p != keep && c.waiting[strings.TrimSuffix(e.Name(), doneSuffix)] == 0 {
+		name := strings.TrimSuffix(e.Name(), doneSuffix)
+		if ext == doneSuffix && p != keep && c.waiting[name] == 0 && c.jobs[name] == nil {
 			files = append(files, file{p, info.Size(), info.ModTime()})
 		}
 	}

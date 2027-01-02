@@ -32,6 +32,7 @@ type Source struct {
 	sessions  map[string]int // mirror -> number of the login that is in use
 	logins    int
 	loginBusy map[string]chan struct{} // held while logging in to the mirror
+	loginFail map[string]failedLogin   // the last login, if it failed
 	links     map[string]cachedLink
 	health    *sources.Health
 }
@@ -54,6 +55,7 @@ func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) 
 		limit:     sources.NewRateLimiter(500 * time.Millisecond),
 		sessions:  make(map[string]int),
 		loginBusy: make(map[string]chan struct{}),
+		loginFail: make(map[string]failedLogin),
 	}
 	if s.hasCredentials() {
 		health.Register(s.Name(), s.apiMirrors())
@@ -153,7 +155,7 @@ func (s *Source) searchAPIOnce(ctx context.Context, base, query string) ([]model
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, searchURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, noReply(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
@@ -342,15 +344,20 @@ func (s *Source) probeAPI(ctx context.Context, mirror string) (bool, string) {
 	if err != nil {
 		return false, sources.StripURL(err).Error()
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
-		return true, ""
+	if err != nil {
+		return false, err.Error()
 	}
 	if IsChallengePage(resp.StatusCode, body) {
 		return false, fmt.Sprintf("api answers with a browser check (HTTP %d)", resp.StatusCode)
 	}
-	return false, fmt.Sprintf("api did not answer in JSON (HTTP %d, %s)", resp.StatusCode, resp.Header.Get("Content-Type"))
+	// The same test as for searches, so that the two never disagree.
+	var down noReplyError
+	if errors.As(apiError(resp.StatusCode, body), &down) {
+		return false, down.Error()
+	}
+	return true, ""
 }
 
 // IsChallengePage is sources.IsChallengePage.
@@ -394,7 +401,7 @@ func (s *Source) requestLink(ctx context.Context, base, id, hash string) (string
 	fileURL := fmt.Sprintf("%s/eapi/book/%s/%s/file", base, url.PathEscape(id), url.PathEscape(hash))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", noReply(err)
 	}
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
 	resp, err := s.apiClient.Do(req)
@@ -537,10 +544,16 @@ type loginResponse struct {
 	} `json:"response"`
 }
 
+type failedLogin struct {
+	at  time.Time
+	err error
+}
+
 // login makes sure there is a session on base and returns its number, which
 // dropSession needs. Logins wait for each other per mirror only, so one that
 // hangs does not hold up the others.
 func (s *Source) login(ctx context.Context, base string) (int, error) {
+	start := time.Now()
 	s.mu.Lock()
 	busy := s.loginBusy[base]
 	if busy == nil {
@@ -556,16 +569,23 @@ func (s *Source) login(ctx context.Context, base string) (int, error) {
 	}
 
 	s.mu.Lock()
-	n := s.sessions[base]
+	n, failed := s.sessions[base], s.loginFail[base]
 	s.mu.Unlock()
 	if n != 0 {
 		return n, nil
 	}
-	if err := s.requestLogin(ctx, base); err != nil {
-		return 0, err
+	if failed.at.After(start) {
+		return 0, failed.err // while this one waited; no need to try again
 	}
+	err := s.requestLogin(ctx, base)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) { // else it says nothing about the mirror
+			s.loginFail[base] = failedLogin{time.Now(), err}
+		}
+		return 0, err
+	}
 	s.logins++
 	s.sessions[base] = s.logins
 	s.saveSession(base)
@@ -581,7 +601,7 @@ func (s *Source) requestLogin(ctx context.Context, base string) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/rpc.php", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return noReply(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
@@ -595,6 +615,9 @@ func (s *Source) requestLogin(ctx context.Context, base string) error {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return noReply(err)
+	}
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return noReply(fmt.Errorf("zlib login HTTP %d (browser check?)", resp.StatusCode))
 	}
 	var lr loginResponse
 	if err := json.Unmarshal(body, &lr); err != nil {
