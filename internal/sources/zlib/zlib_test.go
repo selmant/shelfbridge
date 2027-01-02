@@ -3,6 +3,7 @@ package zlib
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -362,5 +363,76 @@ func TestWaitersShareAFailedLogin(t *testing.T) {
 	wg.Wait()
 	if n := logins.Load(); n > 2 {
 		t.Fatalf("%d logins on the hanging mirror", n)
+	}
+}
+
+// A login that failed only because its request had little time left must not
+// fail the requests waiting for it.
+func TestWaiterLogsInAfterAnotherRanOutOfTime(t *testing.T) {
+	started := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"errors":[],"response":{"user_id":1,"user_key":"k"}}`))
+	}))
+	defer srv.Close()
+	src := newAPISource(srv.URL)
+	short, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	failed := make(chan error, 1)
+	go func() {
+		_, err := src.login(short, srv.URL)
+		failed <- err
+	}()
+	<-started
+	if _, err := src.login(context.Background(), srv.URL); err != nil {
+		t.Fatalf("waiter got the other request's failure: %v", err)
+	}
+	if err := <-failed; err == nil {
+		t.Fatal("the first login should have run out of time")
+	}
+}
+
+// Mirrors on a subdomain may set cookies for the parent domain. After a
+// restart and an expired session, only the new cookie may be sent.
+func TestNewLoginReplacesRestoredCookies(t *testing.T) {
+	var logins, valid atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rpc.php" {
+			n := logins.Add(1)
+			valid.Store(n)
+			http.SetCookie(w, &http.Cookie{Name: "remix_userkey", Value: fmt.Sprint(n), Path: "/", Domain: "books.test"})
+			_, _ = w.Write([]byte(`{"errors":[],"response":{"user_id":1,"user_key":"k"}}`))
+			return
+		}
+		if c := r.CookiesNamed("remix_userkey"); len(c) != 1 || c[0].Value != fmt.Sprint(valid.Load()) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":0,"error":"Access denied"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":1,"books":[]}`))
+	}))
+	defer srv.Close()
+	const mirror = "http://www.books.test"
+	cfg := config.Config{
+		ZLibMirrors: []string{mirror}, SearchTimeout: 5 * time.Second, DataDir: t.TempDir(),
+		ZLibEmail: "a@example.org", ZLibPassword: "x",
+	}
+	start := func() *Source {
+		src := New(cfg, sources.NewHTTPClient(cfg), nil)
+		src.apiClient.Transport = &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
+		}}
+		return src
+	}
+	if _, err := start().login(context.Background(), mirror); err != nil {
+		t.Fatal(err)
+	}
+	valid.Store(-1) // the saved session expires
+	if _, err := start().Search(context.Background(), sources.Query{Text: "dune", Limit: 10}); err != nil {
+		t.Fatalf("search after a new login: %v", err)
+	}
+	if n := logins.Load(); n != 2 {
+		t.Fatalf("%d logins, want 2", n)
 	}
 }
