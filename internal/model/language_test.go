@@ -15,7 +15,12 @@ func TestLanguageCodes(t *testing.T) {
 		"en/fr":            {"en", "fr"},
 		"Klingon":          {"klingon"},
 		"":                 {},
-		" ; ":              {},
+		"Serbian":          {"sr"},
+		"pt-BR":            {"pt"},
+		"Serbo-Croatian":   {"serbo-croatian"},
+
+		"Chinese (Simplified)": {"zh"},
+		" ; ":                  {},
 	}
 	for in, want := range cases {
 		if got := LanguageCodes(in); !reflect.DeepEqual(got, want) {

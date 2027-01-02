@@ -107,6 +107,7 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 			Author:    rel.Author,
 			Format:    rel.Format,
 			SizeBytes: rel.SizeBytes,
+			MD5:       rel.MD5,
 			Magnet:    rel.Magnet,
 			Filename:  rel.Filename(),
 		})

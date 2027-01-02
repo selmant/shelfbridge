@@ -22,6 +22,7 @@ type Config struct {
 	DownloadTimeout  time.Duration
 	DownloadWait     time.Duration
 	DataDir          string
+	CacheMaxBytes    int64
 	HTTPUserAgent    string
 	HTTPProxy        string
 	MaxResults       int
@@ -61,6 +62,7 @@ func Load() (Config, error) {
 		DownloadTimeout:  envDuration("DOWNLOAD_TIMEOUT", 30*time.Minute),
 		DownloadWait:     envDuration("DOWNLOAD_WAIT", 45*time.Second),
 		DataDir:          strings.TrimSpace(os.Getenv("DATA_DIR")),
+		CacheMaxBytes:    int64(envInt("CACHE_MAX_BYTES", 2_000_000_000)),
 		HTTPUserAgent:    envOr("HTTP_USER_AGENT", "shelfbridge/0.1"),
 		HTTPProxy:        strings.TrimSpace(os.Getenv("HTTP_PROXY")),
 		MaxResults:       envInt("MAX_RESULTS", 100),
@@ -116,6 +118,9 @@ func Load() (Config, error) {
 	if cfg.DownloadWait <= 0 {
 		return Config{}, fmt.Errorf("DOWNLOAD_WAIT must be positive")
 	}
+	if cfg.CacheMaxBytes < 0 {
+		return Config{}, fmt.Errorf("CACHE_MAX_BYTES must not be negative (0 means no limit)")
+	}
 	if cfg.MaxResults <= 0 {
 		return Config{}, fmt.Errorf("MAX_RESULTS must be positive")
 	}
@@ -129,9 +134,6 @@ func Load() (Config, error) {
 		if u, err := url.Parse(cfg.AnnasMirrors[0]); err == nil && u.Host != "" {
 			cfg.AnnasDomain = u.Host
 		}
-	}
-	if cfg.ZLibURL == "" && len(cfg.ZLibMirrors) > 0 {
-		cfg.ZLibURL = cfg.ZLibMirrors[0]
 	}
 	if cfg.IndexerName == "" {
 		cfg.IndexerName = defaultIndexerName(cfg)
@@ -161,6 +163,21 @@ func defaultIndexerName(cfg Config) string {
 	default:
 		return "shelfbridge"
 	}
+}
+
+// EnabledSources lists the sources switched on in the configuration.
+func (c Config) EnabledSources() []model.SourceName {
+	var out []model.SourceName
+	if c.SourceLibgen {
+		out = append(out, model.SourceLibgen)
+	}
+	if c.SourceAnnas {
+		out = append(out, model.SourceAnnas)
+	}
+	if c.SourceZLib {
+		out = append(out, model.SourceZLib)
+	}
+	return out
 }
 
 func (c Config) Ready() bool {

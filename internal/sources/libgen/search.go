@@ -49,9 +49,13 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 	// mirror (wrong site, block page), not an empty result.
 	sawSearchPage := false
 	lastProblem := ""
-	for _, mirror := range s.health.Usable(s.Name(), s.cfg.LibgenMirrors) {
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.LibgenMirrors) {
+		if sawSearchPage && s.health.IsDown(s.Name(), mirror) {
+			continue // a working mirror has answered; no need for the last resort
+		}
+		start := time.Now()
 		items, ok, problem := s.searchMirror(ctx, mirror, text)
-		if ctx.Err() == nil {
+		if sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
 			s.health.Report(s.Name(), mirror, ok, problem)
 		}
 		if len(items) > 0 {
@@ -74,7 +78,9 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 func (s *Source) CheckMirrors(ctx context.Context) {
 	for _, mirror := range s.cfg.LibgenMirrors {
 		s.limit.Wait()
-		_, ok, problem := s.searchMirror(ctx, mirror, "test")
+		mctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
+		_, ok, problem := s.searchMirror(mctx, mirror, "test")
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
@@ -95,7 +101,7 @@ func (s *Source) searchMirror(ctx context.Context, mirror, text string) (items [
 		page := strings.SplitN(pathFmt, "?", 2)[0]
 		resp, err := s.client.Get(ctx, u)
 		if err != nil {
-			problem = err.Error()
+			problem = sources.StripURL(err).Error()
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
@@ -142,7 +148,7 @@ var legacyTableRe = regexp.MustCompile(`(?i)<table[^>]+class=["']?c["' >]`)
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	md5 := strings.ToLower(strings.TrimSpace(remoteKey))
 	var lastErr error
-	for _, mirror := range s.health.Usable(s.Name(), s.cfg.LibgenDLMirrors) {
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.LibgenDLMirrors) {
 		adsURL := fmt.Sprintf("%s/ads.php?md5=%s", strings.TrimRight(mirror, "/"), md5)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, adsURL, nil)
 		if err != nil {

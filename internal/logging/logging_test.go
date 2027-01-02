@@ -148,3 +148,25 @@ func TestFileStillWrittenWhenStdoutFails(t *testing.T) {
 		t.Fatalf("record lost when stdout failed: %q", data)
 	}
 }
+
+func TestRotatingFileRecoversFromFailedReopen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	r, err := openRotatingFile(filepath.Join(dir, "a.log"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, _ = r.Write([]byte("first---"))
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Skip("open files cannot be moved here:", err)
+	}
+	if _, err := r.Write([]byte("lost")); err == nil {
+		t.Fatal("expected the reopen to fail")
+	}
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Write([]byte("back")); err != nil {
+		t.Fatalf("log file not reopened: %v", err)
+	}
+}

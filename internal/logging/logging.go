@@ -66,6 +66,8 @@ type rotatingFile struct {
 	max  int64
 	f    *os.File
 	size int64
+
+	closed bool
 }
 
 func openRotatingFile(path string, max int64) (*rotatingFile, error) {
@@ -98,8 +100,13 @@ func (r *rotatingFile) open() error {
 func (r *rotatingFile) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
+	if r.closed {
 		return 0, os.ErrClosed
+	}
+	if r.f == nil { // the last rotation could not reopen the file
+		if err := r.open(); err != nil {
+			return 0, err
+		}
 	}
 	if r.max > 0 && r.size > 0 && r.size+int64(len(p)) > r.max {
 		if err := r.rotate(); err != nil {
@@ -125,6 +132,7 @@ func (r *rotatingFile) rotate() error {
 func (r *rotatingFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
 	if r.f == nil {
 		return nil
 	}

@@ -2,17 +2,21 @@ package download
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/selmant/shelfbridge/internal/model"
 	"github.com/selmant/shelfbridge/internal/sources"
 )
 
@@ -23,8 +27,8 @@ func newCache(t *testing.T) *fileCache {
 	}
 }
 
-func to(url string) func(context.Context) (string, error) {
-	return func(context.Context) (string, error) { return url, nil }
+func to(url string) upstream {
+	return upstream{resolve: func(context.Context) (string, error) { return url, nil }}
 }
 
 func dirNames(t *testing.T, dir string) string {
@@ -182,5 +186,161 @@ func TestRemoveOldOnlyDeletesItsOwnExpiredFiles(t *testing.T) {
 	c.removeOld()
 	if got := dirNames(t, c.dir); got != ".book .txt" {
 		t.Fatalf("left: %q", got)
+	}
+}
+
+func md5Of(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// An error message or a cut-off file must not be kept as the book.
+func TestWrongFileIsNotKept(t *testing.T) {
+	const book = "PK the real book"
+	var bad atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if s := bad.Swap("").(string); s != "" {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(s))
+			return
+		}
+		_, _ = w.Write([]byte(book))
+	}))
+	defer srv.Close()
+
+	for name, c := range map[string]struct {
+		from upstream
+		ok   bool
+	}{
+		"strict checksum":      {upstream{md5: md5Of(book), strictMD5: true, format: "epub"}, false},
+		"text instead of epub": {upstream{format: "epub"}, false},
+		"text, loose checksum": {upstream{md5: md5Of(book), format: "epub"}, false},
+		"a text book":          {upstream{format: "txt"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.from.resolve = to(srv.URL).resolve
+			cache := newCache(t)
+			bad.Store("too many connections, try again later")
+			if _, err := cache.get(context.Background(), "k", 5*time.Second, c.from); (err == nil) != c.ok {
+				t.Fatalf("first grab: %v", err)
+			}
+			path, err := cache.get(context.Background(), "k", 5*time.Second, c.from)
+			if err != nil {
+				t.Fatalf("second grab: %v", err)
+			}
+			if data, _ := os.ReadFile(path); !c.ok && string(data) != book {
+				t.Fatalf("kept %q", data)
+			}
+		})
+	}
+}
+
+func TestMakeRoomDeletesLeastRecentlyUsed(t *testing.T) {
+	c := newCache(t)
+	c.maxTotal = 250
+	for i, name := range []string{"new.book", "mid.book", "old.book"} {
+		p := filepath.Join(c.dir, name)
+		if err := os.WriteFile(p, make([]byte, 100), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		used := time.Now().Add(-time.Duration(i) * time.Minute)
+		_ = os.Chtimes(p, used, used)
+	}
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(c.dir, name))
+		return err == nil
+	}
+	c.makeRoom(0, "")
+	if exists("old.book") || !exists("mid.book") || !exists("new.book") {
+		t.Fatal("want only the oldest file gone")
+	}
+	c.makeRoom(1000, filepath.Join(c.dir, "mid.book"))
+	if !exists("mid.book") || exists("new.book") {
+		t.Fatal("the file just fetched must stay, whatever its size")
+	}
+}
+
+func TestTransfersAreLimited(t *testing.T) {
+	var now, peak atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if n := now.Add(1); n > peak.Load() {
+			peak.Store(n)
+		}
+		time.Sleep(30 * time.Millisecond)
+		now.Add(-1)
+		_, _ = w.Write([]byte("PK"))
+	}))
+	defer srv.Close()
+	c := newCache(t)
+	c.slots = make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.get(context.Background(), strconv.Itoa(i), 5*time.Second, to(srv.URL)); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if peak.Load() > 2 {
+		t.Fatalf("%d transfers at once", peak.Load())
+	}
+}
+
+func TestErrorsDoNotContainTheDownloadKey(t *testing.T) {
+	_, err := newCache(t).get(context.Background(), "k", 5*time.Second, to("http://127.0.0.1:1/get.php?key=ONETIME"))
+	if err == nil || strings.Contains(err.Error(), "ONETIME") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCheckStorage(t *testing.T) {
+	c := newCache(t)
+	if err := c.checkStorage(); err != nil || dirNames(t, c.dir) != "" {
+		t.Fatalf("err=%v left=%q", err, dirNames(t, c.dir))
+	}
+	file := filepath.Join(c.dir, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.dir = filepath.Join(file, "sub")
+	if c.checkStorage() == nil {
+		t.Fatal("unusable directory not reported")
+	}
+}
+
+// resolvesOnce stands for a source whose second lookup fails.
+type resolvesOnce struct {
+	url   string
+	calls atomic.Int32
+}
+
+func (r *resolvesOnce) Name() model.SourceName { return "zlib" }
+
+func (r *resolvesOnce) Resolve(context.Context, string) (string, string, error) {
+	if r.calls.Add(1) > 1 {
+		return "", "", errors.New("mirror down")
+	}
+	return r.url, "", nil
+}
+
+func TestOriginModeFallsBackToOwnWebseed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain") // wrong, but the content is a zip
+		_, _ = w.Write([]byte("PK\x03\x04"))
+	}))
+	defer srv.Close()
+	store := NewStore(time.Minute)
+	id, _ := store.Put(PendingGrab{Source: "zlib", RemoteKey: "1", Filename: "b.epub", Format: "epub"})
+	cfg := testConfig(t)
+	cfg.WebseedMode = "origin"
+	reg := sources.Registry{Resolvers: map[model.SourceName]sources.Resolver{"zlib": &resolvesOnce{url: srv.URL}}}
+	rec := httptest.NewRecorder()
+	NewHandler(cfg, store, reg, http.DefaultClient).ServeDownload(rec, httptest.NewRequest(http.MethodGet, "/download/"+id, nil), id)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/file/") {
+		t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
 	}
 }

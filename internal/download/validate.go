@@ -3,6 +3,7 @@ package download
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -28,6 +29,24 @@ func contentTypeIsHTML(ct string) bool {
 	}
 	switch ct {
 	case "text/html", "application/xhtml+xml", "application/xhtml":
+		return true
+	default:
+		return false
+	}
+}
+
+// isText needs both the header and the content to say so: some servers send
+// books as text/plain.
+func isText(contentType string, prefix []byte) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	return (strings.HasPrefix(ct, "text/") || strings.HasPrefix(ct, "application/json")) &&
+		strings.HasPrefix(http.DetectContentType(prefix), "text/")
+}
+
+// isTextFormat is also true for an unknown format.
+func isTextFormat(format string) bool {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), ".")) {
+	case "", "txt", "rtf", "md", "csv", "fb2", "html", "htm", "xml", "tex":
 		return true
 	default:
 		return false

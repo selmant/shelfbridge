@@ -4,13 +4,16 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+**Upgrading:** fetched files are now stored on disk. A read-only container needs a writable `DATA_DIR` or `/tmp`; the included Compose file uses a volume.
+
+- Fetched files are checked against the MD5 that LibGen and Anna's Archive list, and their total size is limited by `CACHE_MAX_BYTES`.
+- When several sources have the same file, LibGen is preferred over Anna's Archive and Z-Library, whose accounts have a daily download limit.
 - File transfers have their own limit (`DOWNLOAD_TIMEOUT`) instead of `SEARCH_TIMEOUT`, run in the background and are kept on disk (`DATA_DIR`), so a slow grab can be repeated and the webseed no longer fetches the book a second time.
 - Z-Library: the session is saved in `DATA_DIR` and reused until the API refuses it, instead of logging in every 55 minutes and at every start.
 
 - Z-Library API: search results parse again (the API now sends numbers for `id` and `year`), carry MD5, language and year, and downloads use the `/eapi/book/{id}/{hash}/file` link, cached until it expires because each new link counts against the account's daily limit.
-- Webseed proxy: when the upstream answers 416 to a byte range, the whole file is fetched and the range is cut out locally.
 
-- Mirror health: mirrors are probed at startup and every `MIRROR_CHECK_INTERVAL`, dead ones are skipped, and the state is shown on `/ready`, in the log and as `shelfbridge_mirror_up`.
+- Mirror health: mirrors are probed at startup and every `MIRROR_CHECK_INTERVAL`, dead ones are tried last, and the state is shown on `/ready`, in the log and as `shelfbridge_mirror_up`.
 - `EXCLUDE_AUDIOBOOKS` drops audiobook results and the audiobook category.
 - `LANGUAGES` keeps only results in the listed languages (`LANGUAGES_KEEP_UNKNOWN` for results without one). The Z-Library API results now carry their language.
 

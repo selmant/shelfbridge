@@ -5,19 +5,42 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 )
 
 // errSessionRefused means the API no longer accepts the session.
 var errSessionRefused = errors.New("session refused")
 
-// sessionRefused: the API answers 400 "Access denied" without a valid session.
-func sessionRefused(status int) bool {
-	return status == http.StatusBadRequest || status == http.StatusUnauthorized
+var loginErrorRe = regexp.MustCompile(`(?i)access denied|log.?in|sign.?in|unauthori[sz]ed|session`)
+
+// apiError returns what an API reply reports as wrong, or nil. Without a
+// valid session the API answers 400 "Access denied"; a 400 with another
+// message is about the request, and a new login would not help.
+func apiError(status int, body []byte) error {
+	var reply struct {
+		Success flexString `json:"success"`
+		Error   flexString `json:"error"`
+	}
+	_ = json.Unmarshal(body, &reply) // not JSON: the status decides
+	text := string(reply.Error)
+	switch {
+	case status == http.StatusUnauthorized,
+		status == http.StatusBadRequest && text == "",
+		loginErrorRe.MatchString(text):
+		return fmt.Errorf("HTTP %d %s: %w", status, text, errSessionRefused)
+	case status != http.StatusOK || text != "":
+		return fmt.Errorf("HTTP %d %s", status, text)
+	case reply.Success == "0" || reply.Success == "false":
+		return errors.New("the api reports a failure without a reason")
+	}
+	return nil
 }
 
 type savedSession struct {
@@ -83,7 +106,7 @@ func (s *Source) restoreSession() {
 		return
 	}
 	u, err := url.Parse(saved.Base)
-	if err != nil || saved.Base != s.apiBase() || saved.Account != s.accountHash() || len(saved.Cookies) == 0 {
+	if err != nil || !s.isAPIMirror(saved.Base) || saved.Account != s.accountHash() || len(saved.Cookies) == 0 {
 		return
 	}
 	cookies := make([]*http.Cookie, 0, len(saved.Cookies))
@@ -91,12 +114,24 @@ func (s *Source) restoreSession() {
 		cookies = append(cookies, &http.Cookie{Name: name, Value: value, Path: "/"})
 	}
 	s.apiClient.Jar.SetCookies(u, cookies)
-	s.loggedIn = true
+	s.logins++
+	s.sessions[saved.Base] = s.logins
 	slog.Info("zlib session restored")
 }
 
-func (s *Source) dropSession() {
+func (s *Source) isAPIMirror(base string) bool {
+	if s.cfg.ZLibURL != "" {
+		return base == s.apiBase()
+	}
+	return slices.Contains(s.cfg.ZLibMirrors, base)
+}
+
+// dropSession forgets the refused session, unless another request has
+// already replaced it with a new login.
+func (s *Source) dropSession(base string, session int) {
 	s.mu.Lock()
-	s.loggedIn = false
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.sessions[base] == session {
+		delete(s.sessions, base)
+	}
 }

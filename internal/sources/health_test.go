@@ -10,49 +10,82 @@ import (
 	"github.com/selmant/shelfbridge/internal/model"
 )
 
-func TestHealthUsableSkipsDownMirrors(t *testing.T) {
+func TestHealthOrdersDownMirrorsLast(t *testing.T) {
 	h := NewHealth()
 	mirrors := []string{"https://a", "https://b", "https://c"}
 
-	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
-		t.Fatalf("unknown mirrors must all be usable, got %v", got)
+	if got := h.Ordered(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("unknown mirrors must keep their order, got %v", got)
 	}
 	h.Report(model.SourceLibgen, "https://a", false, "HTTP 500")
 	h.Report(model.SourceLibgen, "https://b", true, "")
-	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, []string{"https://b", "https://c"}) {
+	if got := h.Ordered(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, []string{"https://b", "https://c", "https://a"}) {
 		t.Fatalf("got %v", got)
 	}
 	// The same mirror under another source is tracked separately.
-	if got := h.Usable(model.SourceZLib, mirrors); !reflect.DeepEqual(got, mirrors) {
+	if got := h.Ordered(model.SourceZLib, mirrors); !reflect.DeepEqual(got, mirrors) {
 		t.Fatalf("got %v", got)
 	}
 	h.Report(model.SourceLibgen, "https://a", true, "")
-	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
-		t.Fatalf("recovered mirror not used again: %v", got)
+	if got := h.Ordered(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
+		t.Fatalf("recovered mirror not back in its place: %v", got)
 	}
 }
 
-func TestHealthAllDownFallsBackToAll(t *testing.T) {
+func TestAnyUsable(t *testing.T) {
 	h := NewHealth()
-	mirrors := []string{"https://a", "https://b"}
-	for _, m := range mirrors {
-		h.Report(model.SourceLibgen, m, false, "down")
+	both := []model.SourceName{model.SourceLibgen, model.SourceAnnas}
+	h.Report(model.SourceLibgen, "https://a", false, "down")
+	if h.AnyUsable(both[:1]) {
+		t.Fatal("the only source has no mirror that is up")
 	}
-	if got := h.Usable(model.SourceLibgen, mirrors); !reflect.DeepEqual(got, mirrors) {
-		t.Fatalf("got %v", got)
+	if !h.AnyUsable(both) {
+		t.Fatal("a source nothing is known about must count as usable")
 	}
-	if h.AnyUsable() {
-		t.Fatal("AnyUsable must be false when every known mirror is down")
+	h.Report(model.SourceAnnas, "https://b", false, "down")
+	if h.AnyUsable(both) {
+		t.Fatal("every source is down")
+	}
+}
+
+func TestHealthHidesCredentials(t *testing.T) {
+	h := NewHealth()
+	h.Report(model.SourceLibgen, "https://bob:hunter2@a", false, "down")
+	if got := h.Snapshot()[0].Mirror; got != "https://a" {
+		t.Fatalf("mirror shown as %q", got)
+	}
+	if !h.IsDown(model.SourceLibgen, "https://bob:hunter2@a") {
+		t.Fatal("state not found under the configured URL")
+	}
+}
+
+func TestConclusive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	if !Conclusive(context.Background(), time.Now(), time.Minute) {
+		t.Error("an answer in time is conclusive")
+	}
+	if !Conclusive(ctx, time.Now().Add(-time.Minute), time.Minute) {
+		t.Error("a mirror that used up the search time is down")
+	}
+	if Conclusive(ctx, time.Now(), time.Minute) {
+		t.Error("a mirror asked at the very end cannot be judged")
+	}
+	gone, leave := context.WithCancel(context.Background())
+	leave()
+	if Conclusive(gone, time.Now().Add(-time.Minute), time.Minute) {
+		t.Error("a client that hangs up says nothing about the mirror")
 	}
 }
 
 func TestNilHealthIsHarmless(t *testing.T) {
 	var h *Health
 	h.Report(model.SourceLibgen, "https://a", false, "x")
-	if got := h.Usable(model.SourceLibgen, []string{"https://a"}); len(got) != 1 {
+	if got := h.Ordered(model.SourceLibgen, []string{"https://a"}); len(got) != 1 {
 		t.Fatalf("got %v", got)
 	}
-	if !h.AnyUsable() || h.Snapshot() != nil {
+	if !h.AnyUsable([]model.SourceName{model.SourceLibgen}) || h.Snapshot() != nil {
 		t.Fatal("nil health must report nothing and stay usable")
 	}
 }
@@ -70,7 +103,7 @@ func TestRunHealthChecksRunsAtStartAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		RunHealthChecks(ctx, Registry{Searchers: []Searcher{fc}}, NewHealth(), time.Hour, time.Second)
+		RunHealthChecks(ctx, Registry{Searchers: []Searcher{fc}}, NewHealth(), time.Hour)
 		close(done)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
@@ -87,7 +120,7 @@ func TestRunHealthChecksRunsAtStartAndStops(t *testing.T) {
 		t.Fatal("RunHealthChecks did not stop")
 	}
 
-	RunHealthChecks(context.Background(), Registry{Searchers: []Searcher{fc}}, NewHealth(), 0, time.Second)
+	RunHealthChecks(context.Background(), Registry{Searchers: []Searcher{fc}}, NewHealth(), 0)
 	if fc.calls.Load() != 1 {
 		t.Fatal("interval 0 must disable the checks")
 	}

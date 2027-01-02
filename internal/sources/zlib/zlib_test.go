@@ -104,8 +104,8 @@ func TestCheckMirrorsWithCredentialsProbesTheAPI(t *testing.T) {
 	src := New(cfg, sources.NewHTTPClient(cfg), health)
 	src.CheckMirrors(context.Background())
 
-	if got := health.Usable(src.Name(), cfg.ZLibMirrors); len(got) != 1 || got[0] != api.URL {
-		t.Fatalf("usable = %v, want only the mirror whose API answers", got)
+	if !health.IsDown(src.Name(), walled.URL) || health.IsDown(src.Name(), api.URL) {
+		t.Fatalf("state = %+v, want only the mirror whose API answers up", health.Snapshot())
 	}
 	if src.apiBase() != api.URL {
 		t.Fatalf("apiBase = %q, want the healthy mirror", src.apiBase())
@@ -196,8 +196,53 @@ func TestResolveAPICachesTheLink(t *testing.T) {
 func TestResolveAPIReportsRefusedDownload(t *testing.T) {
 	var calls atomic.Int32
 	src := newAPISource(fakeAPI(t, &calls).URL)
-	_, _, err := src.resolveAPI(context.Background(), "42:ffff")
+	_, _, err := src.Resolve(context.Background(), "42:ffff")
 	if err == nil || !strings.Contains(err.Error(), "daily limit") {
 		t.Fatalf("expected a refusal, got %v", err)
+	}
+}
+
+// The settings must come from config.Load: it used to fill ZLibURL, which
+// pinned the API to the first mirror.
+func TestAPIUsesHealthyMirrorWithLoadedConfig(t *testing.T) {
+	var calls atomic.Int32
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	alive := fakeAPI(t, &calls).URL
+	t.Setenv("API_KEY", "k")
+	t.Setenv("ZLIB_URL", "")
+	t.Setenv("ZLIB_MIRRORS", dead.URL+","+alive)
+	t.Setenv("ZLIB_EMAIL", "a@example.org")
+	t.Setenv("ZLIB_PASSWORD", "x")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := New(cfg, sources.NewHTTPClient(cfg), sources.NewHealth())
+	_, _ = src.Search(context.Background(), sources.Query{Text: "dune"}) // finds out that the first is dead
+	items, err := src.Search(context.Background(), sources.Query{Text: "dune"})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items=%d err=%v", len(items), err)
+	}
+}
+
+func TestEmptyAPIResultIsNotAnError(t *testing.T) {
+	var pages atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc.php":
+			_, _ = w.Write([]byte(`{"response":{"user_id":1}}`))
+		case "/eapi/book/search":
+			_, _ = w.Write([]byte(`{"success":1,"books":[]}`))
+		default:
+			pages.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`<title>Checking your browser ...</title>`))
+		}
+	}))
+	defer srv.Close()
+	items, err := newAPISource(srv.URL).Search(context.Background(), sources.Query{Text: "dune"})
+	if err != nil || len(items) != 0 || pages.Load() != 0 {
+		t.Fatalf("items=%d err=%v pages=%d", len(items), err, pages.Load())
 	}
 }

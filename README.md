@@ -71,6 +71,7 @@ All settings are environment variables. `.env.example` contains a complete safe 
 | `DOWNLOAD_TIMEOUT` | `30m` | Time allowed for fetching one file; a transfer without data for a minute is given up earlier |
 | `DOWNLOAD_WAIT` | `45s` | How long a grab waits for the file before it is answered `503`; the transfer goes on |
 | `DATA_DIR` | empty | Directory for fetched files and the Z-Library session; empty uses the temp directory and does not save the session |
+| `CACHE_MAX_BYTES` | `2000000000` | Total size of the fetched files; the ones unused for longest are deleted first. `0` is no limit |
 | `MAX_RESULTS` | `100` | Maximum results returned per request |
 | `MAX_WEBSEED_BYTES` | `524288000` | Maximum upstream file size proxied or hashed |
 | `LANGUAGES` | empty | Comma-separated languages to keep, as codes or English names (`en,it,fr`); empty keeps all |
@@ -85,15 +86,17 @@ The service fails fast for missing or invalid required values. Do not commit `.e
 
 ## File transfers
 
-A torrent needs the hashes of the whole file, so a grab first fetches the book to `DATA_DIR/files`. The transfer runs in the background: if it takes longer than `DOWNLOAD_WAIT` the grab is answered `503` with `Retry-After`, and grabbing the same book again later joins the transfer or uses the finished file. The torrent client is served from that copy. Files not used for 24 hours (or `DOWNLOAD_TTL`, if longer) are deleted when the next transfer starts.
+A torrent needs the hashes of the whole file, so a grab first fetches the book to `DATA_DIR/files`. The transfer runs in the background: if it takes longer than `DOWNLOAD_WAIT` the grab is answered `503` with `Retry-After`, and grabbing the same book again later joins the transfer or uses the finished file. The torrent client is served from that copy. Files not used for 24 hours (or `DOWNLOAD_TTL`, if longer) are deleted, and earlier if all files together exceed `CACHE_MAX_BYTES`. At most eight transfers run at once; more wait their turn. A file whose MD5 is not the one LibGen or Anna's Archive lists is refused and fetched again at the next grab.
+
+The service needs a writable directory for this. A read-only container needs a volume or tmpfs for `DATA_DIR` (or for `/tmp`, if `DATA_DIR` is unset), writable by uid `65532`; the included image and Compose file are set up that way. A log line at startup says if the directory cannot be used. Give each instance its own `DATA_DIR`.
 
 With `DATA_DIR` set, the Z-Library session is kept in `zlib-session.json` and reused after a restart until the API refuses it. Anyone who can read that file can use the account.
 
 ## Mirror health
 
-Mirrors come and go. At startup and every `MIRROR_CHECK_INTERVAL` ShelfBridge probes each configured mirror with a small search (for Z-Library with credentials: the API endpoint) and remembers which ones answered usefully; real searches update the same state. Mirrors known to be down are skipped, unless all of a source's mirrors are down, in which case all are tried. A mirror that stops or starts working is logged once (`mirror down`, `mirror back up`).
+Mirrors come and go. At startup and every `MIRROR_CHECK_INTERVAL` ShelfBridge probes each configured mirror with a small search (for Z-Library with credentials: the API endpoint) and remembers which ones answered usefully; real searches update the same state. Mirrors known to be down are tried last, and only if no other mirror has answered. A mirror that stops or starts working is logged once (`mirror down`, `mirror back up`).
 
-`/ready` lists every mirror with its state after the word `ready`, and answers `503` when no mirror of any source is usable. `shelfbridge_mirror_up{source,mirror}` carries the same state for Prometheus.
+`/ready` lists every mirror with its state after the word `ready`, and answers `503` when no mirror of any enabled source is usable. `shelfbridge_mirror_up{source,mirror}` carries the same state for Prometheus.
 
 ## Logging
 

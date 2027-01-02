@@ -2,7 +2,9 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/url"
 	"sort"
 	"sync"
 	"time"
@@ -32,12 +34,28 @@ func NewHealth() *Health {
 	return &Health{states: make(map[string]MirrorState)}
 }
 
+// StripURL removes the request URL that http.Client puts into its errors: it
+// carries search terms and one-time download keys, and the text ends up in
+// logs, in HTTP responses and on the public /ready page.
+func StripURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
 // Report records the outcome of talking to a mirror and logs changes.
 func (h *Health) Report(source model.SourceName, mirror string, ok bool, reason string) {
 	if h == nil {
 		return
 	}
 	key := string(source) + "|" + mirror
+	// The state is public (/ready, /metrics): never show credentials that
+	// are part of a configured mirror URL.
+	if u, err := url.Parse(mirror); err == nil {
+		mirror = RedactURL(u)
+	}
 	h.mu.Lock()
 	prev, known := h.states[key]
 	h.states[key] = MirrorState{Source: source, Mirror: mirror, OK: ok, Reason: reason, CheckedAt: time.Now()}
@@ -59,26 +77,45 @@ func (h *Health) Report(source model.SourceName, mirror string, ok bool, reason 
 	}
 }
 
-// Usable returns the mirrors not known to be down, in their configured
-// order. If every mirror is down it returns them all, so a stale verdict can
-// never leave a source without anything to try.
-func (h *Health) Usable(source model.SourceName, mirrors []string) []string {
+// Ordered returns all mirrors, those known to be down last and otherwise in
+// their configured order. Down mirrors stay in the list because the verdict
+// can be stale: they are the last resort when the others fail.
+func (h *Health) Ordered(source model.SourceName, mirrors []string) []string {
+	out := make([]string, 0, len(mirrors))
+	var down []string
+	for _, m := range mirrors {
+		if h.IsDown(source, m) {
+			down = append(down, m)
+		} else {
+			out = append(out, m)
+		}
+	}
+	return append(out, down...)
+}
+
+// IsDown reports whether the mirror is known to be down.
+func (h *Health) IsDown(source model.SourceName, mirror string) bool {
 	if h == nil {
-		return mirrors
+		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make([]string, 0, len(mirrors))
-	for _, m := range mirrors {
-		if st, known := h.states[string(source)+"|"+m]; known && !st.OK {
-			continue
-		}
-		out = append(out, m)
+	st, known := h.states[string(source)+"|"+mirror]
+	return known && !st.OK
+}
+
+// Conclusive reports whether a mirror asked since start can be judged by its
+// outcome. It cannot if the caller gave up, or if the search ran out of time
+// that other mirrors had mostly used.
+func Conclusive(ctx context.Context, start time.Time, budget time.Duration) bool {
+	switch {
+	case ctx.Err() == nil:
+		return true
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return time.Since(start) >= budget/2
+	default:
+		return false
 	}
-	if len(out) == 0 {
-		return mirrors
-	}
-	return out
 }
 
 // Snapshot returns every known state, ordered by source and mirror.
@@ -101,28 +138,31 @@ func (h *Health) Snapshot() []MirrorState {
 	return out
 }
 
-// AnyUsable is false only when mirrors are known and all of them are down.
-func (h *Health) AnyUsable() bool {
-	states := h.Snapshot()
-	if len(states) == 0 {
-		return true
+// AnyUsable is false only when every given source has known mirrors and all
+// of them are down. A source nothing is known about counts as usable.
+func (h *Health) AnyUsable(enabled []model.SourceName) bool {
+	up := make(map[model.SourceName]bool)
+	for _, st := range h.Snapshot() {
+		up[st.Source] = up[st.Source] || st.OK
 	}
-	for _, st := range states {
-		if st.OK {
+	for _, source := range enabled {
+		if ok, known := up[source]; ok || !known {
 			return true
 		}
 	}
-	return false
+	return len(enabled) == 0
 }
 
-// MirrorChecker is implemented by sources that can probe their mirrors.
+// MirrorChecker is implemented by sources that can probe their mirrors. Each
+// mirror gets its own time limit, so one that hangs cannot use up the time of
+// the others.
 type MirrorChecker interface {
 	CheckMirrors(ctx context.Context)
 }
 
 // RunHealthChecks probes all mirrors now and then every interval until ctx
 // ends. An interval of zero or less disables the checks.
-func RunHealthChecks(ctx context.Context, registry Registry, health *Health, interval, timeout time.Duration) {
+func RunHealthChecks(ctx context.Context, registry Registry, health *Health, interval time.Duration) {
 	if interval <= 0 || health == nil {
 		return
 	}
@@ -136,9 +176,7 @@ func RunHealthChecks(ctx context.Context, registry Registry, health *Health, int
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				cctx, cancel := context.WithTimeout(ctx, timeout)
-				defer cancel()
-				checker.CheckMirrors(cctx)
+				checker.CheckMirrors(ctx)
 			}()
 		}
 		wg.Wait()

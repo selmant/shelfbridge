@@ -25,6 +25,9 @@ import (
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
+	// A log reader that goes away must not take the service with it.
+	signal.Ignore(syscall.SIGPIPE)
+
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config load failed", "err", err)
@@ -47,7 +50,17 @@ func main() {
 
 	checkCtx, stopChecks := context.WithCancel(context.Background())
 	defer stopChecks()
-	go sources.RunHealthChecks(checkCtx, registry, health, cfg.MirrorCheckInterval, 2*cfg.SearchTimeout)
+	go sources.RunHealthChecks(checkCtx, registry, health, cfg.MirrorCheckInterval)
+	go dlHandler.RunCleanup(checkCtx)
+
+	if err := dlHandler.CheckStorage(); err != nil {
+		slog.Error("cannot store files, so downloads will fail: set DATA_DIR to a writable directory", "err", err)
+	}
+	for _, lang := range cfg.Languages {
+		if !model.KnownLanguage(lang) {
+			slog.Warn("LANGUAGES entry not recognised, it only matches results that spell it the same way", "entry", lang)
+		}
+	}
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,

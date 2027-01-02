@@ -29,7 +29,8 @@ type Source struct {
 	apiClient *http.Client
 	limit     *sources.RateLimiter
 	mu        sync.Mutex
-	loggedIn  bool
+	sessions  map[string]int // mirror -> number of the login that is in use
+	logins    int
 	links     map[string]cachedLink
 	health    *sources.Health
 }
@@ -50,6 +51,7 @@ func New(cfg config.Config, client *sources.HTTPClient, health *sources.Health) 
 		apiClient: apiClient,
 		health:    health,
 		limit:     sources.NewRateLimiter(500 * time.Millisecond),
+		sessions:  make(map[string]int),
 	}
 	s.restoreSession()
 	return s
@@ -66,32 +68,51 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 
 	if s.hasCredentials() {
 		items, err := s.searchAPI(ctx, text)
-		if err == nil && len(items) > 0 {
+		if err == nil {
 			return items, nil
 		}
-		if err != nil {
-			slog.Warn("zlib api search failed, trying the html search", "err", err)
-		} else {
-			slog.Info("zlib api search had no results, trying the html search")
-		}
+		slog.Warn("zlib api search failed, trying the html search", "err", err)
 	}
 	return s.searchHTML(ctx, text)
 }
 
 func (s *Source) searchAPI(ctx context.Context, query string) ([]model.Release, error) {
-	items, err := s.searchAPIOnce(ctx, query)
-	if errors.Is(err, errSessionRefused) {
-		s.dropSession()
-		items, err = s.searchAPIOnce(ctx, query)
+	base := s.apiBase()
+	start := time.Now()
+	var items []model.Release
+	err := s.withSession(ctx, base, func() (err error) {
+		items, err = s.searchAPIOnce(ctx, base, query)
+		return err
+	})
+	// Only a mirror that did not answer is down; an error it reports itself
+	// (a wrong password, say) shows that its API is there.
+	var unreachable *url.Error
+	if err == nil {
+		s.health.Report(s.Name(), base, true, "")
+	} else if errors.As(err, &unreachable) && sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
+		s.health.Report(s.Name(), base, false, sources.StripURL(err).Error())
 	}
 	return items, err
 }
 
-func (s *Source) searchAPIOnce(ctx context.Context, query string) ([]model.Release, error) {
-	if err := s.login(ctx); err != nil {
-		return nil, err
+// withSession runs call with a login on base. If the API refuses the
+// session, it logs in and tries once more.
+func (s *Source) withSession(ctx context.Context, base string, call func() error) error {
+	var err error
+	for range 2 {
+		session, lerr := s.login(ctx, base)
+		if lerr != nil {
+			return lerr
+		}
+		if err = call(); !errors.Is(err, errSessionRefused) {
+			return err
+		}
+		s.dropSession(base, session)
 	}
-	base := s.apiBase()
+	return err
+}
+
+func (s *Source) searchAPIOnce(ctx context.Context, base, query string) ([]model.Release, error) {
 	searchURL := base + "/eapi/book/search"
 	form := url.Values{}
 	form.Set("message", query)
@@ -114,11 +135,8 @@ func (s *Source) searchAPIOnce(ctx context.Context, query string) ([]model.Relea
 	if err != nil {
 		return nil, err
 	}
-	if sessionRefused(resp.StatusCode) {
-		return nil, fmt.Errorf("zlib search HTTP %d: %w", resp.StatusCode, errSessionRefused)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("zlib search HTTP %d", resp.StatusCode)
+	if err := apiError(resp.StatusCode, body); err != nil {
+		return nil, fmt.Errorf("zlib search: %w", err)
 	}
 
 	var payload struct {
@@ -179,10 +197,15 @@ func (s *Source) hasCredentials() bool {
 func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release, error) {
 	usable := false
 	lastProblem := ""
-	for _, mirror := range s.health.Usable(s.Name(), s.cfg.ZLibMirrors) {
+	// With credentials the health state describes the API, not the pages.
+	pageHealth := !s.hasCredentials()
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.ZLibMirrors) {
+		if usable && pageHealth && s.health.IsDown(s.Name(), mirror) {
+			continue // a working mirror has answered; no need for the last resort
+		}
+		start := time.Now()
 		items, ok, problem := s.searchMirrorHTML(ctx, mirror, query)
-		// With credentials the health state describes the API, not the pages.
-		if !s.hasCredentials() && ctx.Err() == nil {
+		if pageHealth && sources.Conclusive(ctx, start, s.cfg.SearchTimeout) {
 			s.health.Report(s.Name(), mirror, ok, problem)
 		}
 		if len(items) > 0 {
@@ -220,7 +243,7 @@ func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (it
 	// to the same URL, which loops forever without one.
 	resp, err := s.apiClient.Do(req)
 	if err != nil {
-		return nil, false, err.Error()
+		return nil, false, sources.StripURL(err).Error()
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -251,15 +274,21 @@ func (s *Source) searchMirrorHTML(ctx context.Context, mirror, query string) (it
 // CheckMirrors records which mirrors are usable: with credentials, the ones
 // whose API answers in JSON; without, the ones whose search page is served.
 func (s *Source) CheckMirrors(ctx context.Context) {
-	for _, mirror := range s.cfg.ZLibMirrors {
+	mirrors := s.cfg.ZLibMirrors
+	if s.hasCredentials() && s.cfg.ZLibURL != "" {
+		mirrors = []string{s.cfg.ZLibURL} // the only API base in use
+	}
+	for _, mirror := range mirrors {
 		s.limit.Wait()
 		var ok bool
 		var problem string
+		mctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 		if s.hasCredentials() {
-			ok, problem = s.probeAPI(ctx, mirror)
+			ok, problem = s.probeAPI(mctx, mirror)
 		} else {
-			_, ok, problem = s.searchMirrorHTML(ctx, mirror, "test")
+			_, ok, problem = s.searchMirrorHTML(mctx, mirror, "test")
 		}
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
@@ -279,7 +308,7 @@ func (s *Source) probeAPI(ctx context.Context, mirror string) (bool, string) {
 	req.Header.Set("User-Agent", s.cfg.HTTPUserAgent)
 	resp, err := s.apiClient.Do(req)
 	if err != nil {
-		return false, err.Error()
+		return false, sources.StripURL(err).Error()
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
@@ -296,16 +325,10 @@ func (s *Source) probeAPI(ctx context.Context, mirror string) (bool, string) {
 var IsChallengePage = sources.IsChallengePage
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
-	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
-		url, name, err := s.resolveAPI(ctx, remoteKey)
-		if errors.Is(err, errSessionRefused) {
-			s.dropSession()
-			url, name, err = s.resolveAPI(ctx, remoteKey)
-		}
-		if err == nil {
-			return url, name, nil
-		}
-		slog.Warn("zlib api resolve failed, trying the html mirrors", "key", remoteKey, "err", err)
+	// A key with a hash came from the API and only the API can resolve it.
+	// Its error (the daily limit, for example) is the one worth showing.
+	if s.hasCredentials() && strings.Contains(remoteKey, ":") {
+		return s.resolveAPI(ctx, remoteKey)
 	}
 	return s.resolveHTML(ctx, remoteKey)
 }
@@ -322,10 +345,22 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	if link, name, ok := s.cachedLink(remoteKey); ok {
 		return link, name, nil
 	}
-	if err := s.login(ctx); err != nil {
+	base := s.apiBase()
+	var link, name string
+	err := s.withSession(ctx, base, func() (err error) {
+		link, name, err = s.requestLink(ctx, base, id, hash)
+		return err
+	})
+	if err != nil {
 		return "", "", err
 	}
-	fileURL := fmt.Sprintf("%s/eapi/book/%s/%s/file", s.apiBase(), url.PathEscape(id), url.PathEscape(hash))
+	s.cacheLink(remoteKey, link, name)
+	slog.Info("zlib download link created", "key", remoteKey, "name", name)
+	return link, name, nil
+}
+
+func (s *Source) requestLink(ctx context.Context, base, id, hash string) (string, string, error) {
+	fileURL := fmt.Sprintf("%s/eapi/book/%s/%s/file", base, url.PathEscape(id), url.PathEscape(hash))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return "", "", err
@@ -340,13 +375,11 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	if err != nil {
 		return "", "", err
 	}
-	if sessionRefused(resp.StatusCode) {
-		return "", "", fmt.Errorf("zlib file info HTTP %d: %w", resp.StatusCode, errSessionRefused)
+	if err := apiError(resp.StatusCode, body); err != nil {
+		return "", "", fmt.Errorf("zlib file info: %w", err)
 	}
 	var payload struct {
-		Success flexString `json:"success"`
-		Error   string     `json:"error"`
-		File    struct {
+		File struct {
 			DownloadLink  string `json:"downloadLink"`
 			Extension     string `json:"extension"`
 			AllowDownload *bool  `json:"allowDownload"`
@@ -354,9 +387,6 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return "", "", fmt.Errorf("zlib file info HTTP %d: %w", resp.StatusCode, err)
-	}
-	if payload.Error != "" {
-		return "", "", fmt.Errorf("zlib file info: %s", payload.Error)
 	}
 	if payload.File.AllowDownload != nil && !*payload.File.AllowDownload {
 		return "", "", fmt.Errorf("zlib does not allow this download (daily limit reached?)")
@@ -368,10 +398,7 @@ func (s *Source) resolveAPI(ctx context.Context, remoteKey string) (string, stri
 	if ext == "" {
 		ext = "epub"
 	}
-	name := id + "." + ext
-	s.cacheLink(remoteKey, payload.File.DownloadLink, name)
-	slog.Info("zlib download link created", "key", remoteKey, "extension", ext)
-	return payload.File.DownloadLink, name, nil
+	return payload.File.DownloadLink, id + "." + ext, nil
 }
 
 type cachedLink struct {
@@ -440,7 +467,7 @@ func (f *flexString) UnmarshalJSON(b []byte) error {
 
 func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, string, error) {
 	id := strings.Split(remoteKey, ":")[0]
-	for _, mirror := range s.health.Usable(s.Name(), s.cfg.ZLibMirrors) {
+	for _, mirror := range s.health.Ordered(s.Name(), s.cfg.ZLibMirrors) {
 		u := fmt.Sprintf("%s/dl/%s", strings.TrimRight(mirror, "/"), url.PathEscape(id))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -463,11 +490,12 @@ func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, str
 	return "", "", fmt.Errorf("zlib resolve failed for %s", remoteKey)
 }
 
+// apiBase is ZLIB_URL or else the first mirror not known to be down.
 func (s *Source) apiBase() string {
 	if s.cfg.ZLibURL != "" {
 		return strings.TrimRight(s.cfg.ZLibURL, "/")
 	}
-	if mirrors := s.health.Usable(s.Name(), s.cfg.ZLibMirrors); len(mirrors) > 0 {
+	if mirrors := s.health.Ordered(s.Name(), s.cfg.ZLibMirrors); len(mirrors) > 0 {
 		return strings.TrimRight(mirrors[0], "/")
 	}
 	return ""
@@ -481,14 +509,24 @@ type loginResponse struct {
 	} `json:"response"`
 }
 
-func (s *Source) login(ctx context.Context) error {
+// login makes sure there is a session on base and returns its number, which
+// dropSession needs.
+func (s *Source) login(ctx context.Context, base string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loggedIn {
-		return nil
+	if n := s.sessions[base]; n != 0 {
+		return n, nil
 	}
+	if err := s.requestLogin(ctx, base); err != nil {
+		return 0, err
+	}
+	s.logins++
+	s.sessions[base] = s.logins
+	s.saveSession(base)
+	return s.logins, nil
+}
 
-	base := s.apiBase()
+func (s *Source) requestLogin(ctx context.Context, base string) error {
 	form := url.Values{}
 	form.Set("email", s.cfg.ZLibEmail)
 	form.Set("password", s.cfg.ZLibPassword)
@@ -522,8 +560,6 @@ func (s *Source) login(ctx context.Context) error {
 	if lr.Response.UserID == 0 {
 		return fmt.Errorf("zlib login failed")
 	}
-	s.loggedIn = true
-	s.saveSession(base)
 	return nil
 }
 

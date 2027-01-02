@@ -48,7 +48,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		// "ready" stays the first word; one line per known mirror follows.
 		status, body := http.StatusOK, "ready"
-		if !s.health.AnyUsable() {
+		if !s.health.AnyUsable(s.cfg.EnabledSources()) {
 			status, body = http.StatusServiceUnavailable, "not ready: no mirror is usable"
 		}
 		for _, st := range s.health.Snapshot() {
@@ -66,12 +66,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/torznab/api", s.torznab)
 	mux.HandleFunc("/download/", s.handleDownload)
 	mux.HandleFunc("/file/", s.handleFile)
-	return withAccessLog(withSecurityHeaders(mux))
+	return withAccessLog(s.cfg.APIKey, withSecurityHeaders(mux))
 }
 
 // withAccessLog writes one record per request. The raw URL is never logged:
 // the query string and the webseed path both carry the API key.
-func withAccessLog(next http.Handler) http.Handler {
+func withAccessLog(apiKey string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -84,7 +84,7 @@ func withAccessLog(next http.Handler) http.Handler {
 		}
 		attrs := []any{
 			"method", r.Method,
-			"path", redactPath(r.URL.Path),
+			"path", redactPath(r.URL.Path, apiKey),
 			"status", rec.status,
 			"bytes", rec.bytes,
 			"duration", time.Since(start).Round(time.Millisecond),
@@ -121,8 +121,12 @@ func (s *statusRecorder) Write(p []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-// redactPath hides the API key in /file/{apikey}/{id}/{name}.
-func redactPath(p string) string {
+// redactPath hides the API key wherever it is in the path, and whatever is in
+// its place in /file/{apikey}/{id}/{name}: a wrong key may be a mistyped one.
+func redactPath(p, apiKey string) string {
+	if apiKey != "" {
+		p = strings.ReplaceAll(p, apiKey, "[redacted]")
+	}
 	rest, ok := strings.CutPrefix(p, "/file/")
 	if !ok {
 		return p

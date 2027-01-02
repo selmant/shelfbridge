@@ -2,6 +2,7 @@ package zlib
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,5 +71,57 @@ func TestRefusedSessionIsTriedOnlyTwice(t *testing.T) {
 	_, err := newAPISource(srv.URL).searchAPI(context.Background(), "dune")
 	if err == nil || !strings.Contains(err.Error(), "401") || searches.Load() != 2 {
 		t.Fatalf("err=%v after %d searches", err, searches.Load())
+	}
+}
+
+func TestAPIError(t *testing.T) {
+	for _, c := range []struct {
+		status        int
+		body          string
+		fails, refuse bool
+	}{
+		{200, `{"success":1,"books":[]}`, false, false},
+		{200, `{"books":[]}`, false, false},
+		{200, `{"success":0,"error":"Please login"}`, true, true},
+		{200, `{"success":0}`, true, false},
+		{400, `{"success":0,"error":"Access denied"}`, true, true},
+		{400, ``, true, true},
+		{400, `{"success":0,"error":"Book not found"}`, true, false},
+		{401, `<html>`, true, true},
+		{403, `{"error":"Access denied"}`, true, true},
+		{503, `<html>`, true, false},
+	} {
+		err := apiError(c.status, []byte(c.body))
+		if (err != nil) != c.fails || errors.Is(err, errSessionRefused) != c.refuse {
+			t.Errorf("apiError(%d, %s) = %v", c.status, c.body, err)
+		}
+	}
+}
+
+// A request refused on an old session must not discard the login that
+// another request has made since.
+func TestDropSessionKeepsNewerLogin(t *testing.T) {
+	var logins atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		logins.Add(1)
+		_, _ = w.Write([]byte(`{"response":{"user_id":1}}`))
+	}))
+	defer srv.Close()
+	src := newAPISource(srv.URL)
+	login := func() int {
+		t.Helper()
+		n, err := src.login(context.Background(), srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	old := login()
+	src.dropSession(srv.URL, old)
+	login()
+	src.dropSession(srv.URL, old) // the second request on the old session
+	login()
+	if n := logins.Load(); n != 2 {
+		t.Fatalf("logins = %d, want 2", n)
 	}
 }

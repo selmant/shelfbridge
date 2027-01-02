@@ -15,6 +15,7 @@ import (
 
 	"github.com/selmant/shelfbridge/internal/config"
 	"github.com/selmant/shelfbridge/internal/metrics"
+	"github.com/selmant/shelfbridge/internal/model"
 	"github.com/selmant/shelfbridge/internal/sources"
 )
 
@@ -28,7 +29,11 @@ type Handler struct {
 func NewHandler(cfg config.Config, store *Store, registry sources.Registry, client *http.Client) *Handler {
 	dir := cfg.DataDir
 	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "shelfbridge")
+		name := "shelfbridge"
+		if uid := os.Getuid(); uid >= 0 { // -1 on Windows
+			name = fmt.Sprintf("shelfbridge-%d", uid)
+		}
+		dir = filepath.Join(os.TempDir(), name)
 	}
 	// Same transport and redirect rules, but without the overall timeout of
 	// the search client: the file cache has its own limits.
@@ -41,7 +46,27 @@ func NewHandler(cfg config.Config, store *Store, registry sources.Registry, clie
 		timeout:   cfg.DownloadTimeout,
 		stall:     stallTimeout,
 		retention: max(fileRetention, cfg.DownloadTTL),
+		maxTotal:  cfg.CacheMaxBytes,
+		slots:     make(chan struct{}, maxTransfers),
 	}}
+}
+
+// CheckStorage reports whether fetched files can be stored; without that
+// only magnet downloads work.
+func (h *Handler) CheckStorage() error { return h.files.checkStorage() }
+
+// RunCleanup deletes expired files every hour until ctx ends.
+func (h *Handler) RunCleanup(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		h.files.removeOld()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (h *Handler) ServeDownload(w http.ResponseWriter, r *http.Request, id string) {
@@ -128,8 +153,13 @@ func retryLater(w http.ResponseWriter, err error) {
 // the download id: every search hands out new ids.
 func (h *Handler) fetch(r *http.Request, grab PendingGrab) (string, error) {
 	key := strings.Join([]string{string(grab.Source), grab.RemoteKey, grab.DirectURL}, "\n")
-	return h.files.get(r.Context(), key, h.cfg.DownloadWait, func(ctx context.Context) (string, error) {
-		return h.resolveDirectURL(ctx, grab)
+	return h.files.get(r.Context(), key, h.cfg.DownloadWait, upstream{
+		resolve: func(ctx context.Context) (string, error) { return h.resolveDirectURL(ctx, grab) },
+		format:  grab.Format,
+		md5:     grab.MD5,
+		// LibGen and Anna's Archive files are addressed by their MD5. Whether
+		// Z-Library always sends the exact file it lists is not known.
+		strictMD5: grab.Source == model.SourceLibgen || grab.Source == model.SourceAnnas,
 	})
 }
 
@@ -148,8 +178,11 @@ func (h *Handler) buildTorrent(r *http.Request, grab PendingGrab, id string) ([]
 		return nil, err
 	}
 	if h.cfg.WebseedMode == "origin" {
-		if webseed, err = h.resolveDirectURL(r.Context(), grab); err != nil {
-			return nil, err
+		origin, err := h.resolveDirectURL(r.Context(), grab)
+		if err != nil {
+			slog.Warn("no origin link for the webseed, serving the file from here", "id", id, "err", sources.StripURL(err))
+		} else {
+			webseed = origin
 		}
 	}
 	return BuildWebseedTorrent(name, webseed, int64(len(data)), data)

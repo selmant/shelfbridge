@@ -10,7 +10,7 @@ func Dedupe(items []model.Release) []model.Release {
 	for _, item := range items {
 		key := item.Fingerprint()
 		if idx, ok := seen[key]; ok {
-			if dedupeScore(item) > dedupeScore(out[idx]) {
+			if better(item, out[idx]) {
 				out[idx] = item
 			}
 			continue
@@ -19,6 +19,15 @@ func Dedupe(items []model.Release) []model.Release {
 		out = append(out, item)
 	}
 	return out
+}
+
+// better prefers the more useful format, and between equal copies the source
+// with fewer limits: Z-Library accounts have a small daily download quota.
+func better(a, b model.Release) bool {
+	if as, bs := dedupeScore(a), dedupeScore(b); as != bs {
+		return as > bs
+	}
+	return sourceOrder[a.Source] > sourceOrder[b.Source]
 }
 
 func dedupeScore(r model.Release) int {
