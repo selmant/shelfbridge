@@ -70,8 +70,17 @@ All settings are environment variables. `.env.example` contains a complete safe 
 | `DOWNLOAD_TTL` | `1h` | Lifetime of in-memory download IDs |
 | `MAX_RESULTS` | `100` | Maximum results returned per request |
 | `MAX_WEBSEED_BYTES` | `524288000` | Maximum upstream file size proxied or hashed |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `LOG_FILE` | empty | Also append the log to this file (stdout is always used) |
+| `LOG_FILE_MAX_BYTES` | `10485760` | Size at which `LOG_FILE` is renamed to `<name>.1` and restarted; `0` never rotates |
 
 The service fails fast for missing or invalid required values. Do not commit `.env`, credentials, or cookies.
+
+## Logging
+
+ShelfBridge logs to stdout in `key=value` text. Set `LOG_FILE` to keep a copy on disk as well, for example when it runs as a background process without a log collector. One previous file is kept (`<name>.1`).
+
+At `info` each request, search (query, per-source result counts and timings, and how many results survived relevance filtering and dedupe) and download is one line, and failures say which source or download id was involved. Every request to a mirror is logged with its URL, HTTP status, content type, bytes read and duration, and a mirror that is skipped or returns a page without results says why, with the page title (a challenge or block page shows up there). `debug` adds the health/metrics probes. The API key is never written: the query string is not logged and the key in `/file/{apikey}/...` paths is replaced with `[redacted]`, and secret-looking query values in mirror URLs are redacted too. Search terms and book titles are logged, so treat the file as private.
 
 ## Endpoints
 

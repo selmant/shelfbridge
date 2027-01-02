@@ -25,7 +25,7 @@ func NewHTTPClient(cfg config.Config) *HTTPClient {
 	return &HTTPClient{
 		client: &http.Client{
 			Timeout:   cfg.SearchTimeout,
-			Transport: transport,
+			Transport: loggingTransport{next: transport},
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return http.ErrUseLastResponse

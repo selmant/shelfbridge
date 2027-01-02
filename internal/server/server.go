@@ -1,8 +1,10 @@
 package server
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -46,7 +48,73 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/torznab/api", s.torznab)
 	mux.HandleFunc("/download/", s.handleDownload)
 	mux.HandleFunc("/file/", s.handleFile)
-	return withSecurityHeaders(mux)
+	return withAccessLog(withSecurityHeaders(mux))
+}
+
+// withAccessLog writes one record per request. The raw URL is never logged:
+// the query string and the webseed path both carry the API key.
+func withAccessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		level := slog.LevelInfo
+		switch r.URL.Path {
+		case "/health", "/ready", "/metrics":
+			level = slog.LevelDebug
+		}
+		attrs := []any{
+			"method", r.Method,
+			"path", redactPath(r.URL.Path),
+			"status", rec.status,
+			"bytes", rec.bytes,
+			"duration", time.Since(start).Round(time.Millisecond),
+			"remote", r.RemoteAddr,
+		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			attrs = append(attrs, "range", rng)
+		}
+		slog.Log(r.Context(), level, "request", attrs...)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+	wrote  bool
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.wrote {
+		s.status, s.wrote = code, true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	s.wrote = true
+	n, err := s.ResponseWriter.Write(p)
+	s.bytes += int64(n)
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// redactPath hides the API key in /file/{apikey}/{id}/{name}.
+func redactPath(p string) string {
+	rest, ok := strings.CutPrefix(p, "/file/")
+	if !ok {
+		return p
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) < 3 {
+		return p
+	}
+	parts[0] = "[redacted]"
+	return "/file/" + strings.Join(parts, "/")
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -64,6 +132,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if !torznab.CheckAPIKey(r, s.cfg.APIKey) {
+		slog.Warn("download request rejected: bad or missing API key", "remote", r.RemoteAddr)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -83,6 +152,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pathKey != s.cfg.APIKey && !torznab.CheckAPIKey(r, s.cfg.APIKey) {
+		slog.Warn("webseed request rejected: bad or missing API key", "remote", r.RemoteAddr)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

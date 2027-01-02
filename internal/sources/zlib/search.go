@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -61,6 +62,11 @@ func (s *Source) Search(ctx context.Context, q sources.Query) ([]model.Release, 
 		items, err := s.searchAPI(ctx, text)
 		if err == nil && len(items) > 0 {
 			return items, nil
+		}
+		if err != nil {
+			slog.Warn("zlib api search failed, trying the html search", "err", err)
+		} else {
+			slog.Info("zlib api search had no results, trying the html search")
 		}
 	}
 	return s.searchHTML(ctx, text)
@@ -161,21 +167,30 @@ func (s *Source) searchHTML(ctx context.Context, query string) ([]model.Release,
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil || resp.StatusCode >= 400 {
+			slog.Warn("zlib mirror skipped", "mirror", mirror, "status", resp.StatusCode, "err", err)
 			continue
 		}
 		items := ParseSearchHTML(string(body), mirror)
 		if len(items) > 0 {
 			return items, nil
 		}
+		slog.Info("zlib page had no result cards",
+			"mirror", mirror,
+			"status", resp.StatusCode,
+			"bytes", len(body),
+			"page_title", sources.PageTitle(body),
+		)
 	}
 	return nil, nil
 }
 
 func (s *Source) Resolve(ctx context.Context, remoteKey string) (string, string, error) {
 	if s.cfg.ZLibEmail != "" && s.cfg.ZLibPassword != "" {
-		if url, name, err := s.resolveAPI(ctx, remoteKey); err == nil {
+		url, name, err := s.resolveAPI(ctx, remoteKey)
+		if err == nil {
 			return url, name, nil
 		}
+		slog.Warn("zlib api resolve failed, trying the html mirrors", "key", remoteKey, "err", err)
 	}
 	return s.resolveHTML(ctx, remoteKey)
 }
@@ -223,6 +238,7 @@ func (s *Source) resolveHTML(ctx context.Context, remoteKey string) (string, str
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return finalURL, id + ".epub", nil
 		}
+		slog.Warn("zlib mirror did not resolve the download", "mirror", mirror, "key", remoteKey, "status", resp.StatusCode)
 	}
 	return "", "", fmt.Errorf("zlib resolve failed for %s", remoteKey)
 }

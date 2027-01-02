@@ -51,11 +51,12 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 			metrics.SourceDuration.WithLabelValues(string(src.Name())).Observe(time.Since(start).Seconds())
 			if err != nil {
 				metrics.SourceErrors.WithLabelValues(string(src.Name())).Inc()
-				slog.Warn("source search failed", "source", src.Name(), "err", err)
+				slog.Warn("source search failed", "source", src.Name(), "duration", time.Since(start).Round(time.Millisecond), "err", err)
 				ch <- result{}
 				return
 			}
 			metrics.SourceResults.WithLabelValues(string(src.Name())).Add(float64(len(items)))
+			slog.Info("source search", "source", src.Name(), "results", len(items), "duration", time.Since(start).Round(time.Millisecond))
 			ch <- result{items: items}
 		}(src)
 	}
@@ -70,6 +71,7 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 		merged = append(merged, r.items...)
 	}
 
+	found := len(merged)
 	for i := range merged {
 		merged[i] = NormalizeReleaseCategory(merged[i])
 	}
@@ -80,7 +82,9 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 		merged = FilterRelevant(merged, q.Text, "")
 	}
 
+	relevant := len(merged)
 	merged = Dedupe(merged)
+	deduped := len(merged)
 	Sort(merged)
 	if q.AutoGrab {
 		merged = FilterForAutoGrab(merged)
@@ -102,9 +106,17 @@ func (e *Engine) Search(ctx context.Context, q sources.Query) []IndexedRelease {
 			Filename:  rel.Filename(),
 		})
 		if err != nil {
+			slog.Warn("download id not stored", "source", rel.Source, "title", rel.Title, "err", err)
 			continue
 		}
 		out = append(out, IndexedRelease{Release: rel, DownloadID: id})
 	}
+	slog.Info("search pipeline",
+		"found", found,
+		"relevant", relevant,
+		"deduped", deduped,
+		"auto_grab", q.AutoGrab,
+		"returned", len(out),
+	)
 	return out
 }

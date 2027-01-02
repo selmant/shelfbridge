@@ -4,6 +4,10 @@ All notable changes to ShelfBridge are documented here.
 
 ## [Unreleased]
 
+- Request, search, per-source and download log lines, with the API key kept out of them.
+- Every upstream mirror request is logged (URL, status, content type, bytes, duration), and skipped mirrors and pages without results say why.
+- `LOG_LEVEL`, and `LOG_FILE` / `LOG_FILE_MAX_BYTES` to also write the log to a size-rotated file.
+
 ## [0.1.0] - 2026-07-14
 
 Initial public release.
